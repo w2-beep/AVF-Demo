@@ -1,0 +1,665 @@
+// JNI bridge between Kotlin NativeEditor and avf::Editor.
+//
+// Mirrors native_player.cc's Holder model: nativeCreate() allocates an
+// Editor + a global ref to the Java listener; nativeDestroy() frees both.
+// All callbacks (on_eos / on_error / on_first_frame_rendered) fire on
+// avf's internal notify thread; the Java side is expected to marshal
+// onto the UI thread.
+
+#include <jni.h>
+
+#include <android/log.h>
+#include <android/native_window.h>
+#include <android/native_window_jni.h>
+
+#include <memory>
+#include <mutex>
+#include <string>
+#include <vector>
+
+#include "avf/api/editor.h"
+#include "avf/core/clock_time.h"
+#include "avf/core/error.h"
+#include "avf/core/result.h"
+#include "avf/platforms/android/android_jvm.h"
+
+namespace {
+
+constexpr const char* TAG = "AVFDemo/JNI/Editor";
+
+#define LOGI(...) __android_log_print(ANDROID_LOG_INFO,  TAG, __VA_ARGS__)
+#define LOGW(...) __android_log_print(ANDROID_LOG_WARN,  TAG, __VA_ARGS__)
+#define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, TAG, __VA_ARGS__)
+
+// Editor needs to outlive callback dispatches, so we keep both the Editor
+// and the Java listener under one Holder. ANativeWindow is also stashed
+// here: avf doesn't take ownership of the window, so we release it on
+// destroy / setPreviewSurface(null).
+struct Holder {
+    std::unique_ptr<avf::Editor> editor;
+
+    std::mutex      cb_mu;
+    jobject         listener           = nullptr;  // global ref
+    jmethodID       on_error           = nullptr;
+    jmethodID       on_eos             = nullptr;
+    jmethodID       on_first_frame     = nullptr;
+    jmethodID       on_export_progress = nullptr;
+    jmethodID       on_export_done     = nullptr;
+
+    std::mutex      win_mu;
+    ANativeWindow*  preview_window  = nullptr;
+
+    Holder() : editor(std::make_unique<avf::Editor>()) {}
+
+    Holder(const Holder&)            = delete;
+    Holder& operator=(const Holder&) = delete;
+    ~Holder() {
+        // Drop the editor first so its pipeline walks to NULL and releases
+        // the borrowed ANativeWindow before we drop our reference.
+        editor.reset();
+        if (preview_window) ANativeWindow_release(preview_window);
+    }
+};
+
+Holder* holder_of(jlong h) { return reinterpret_cast<Holder*>(h); }
+
+// Cached jclass + FieldIDs for com/example/audio_video_framework_demo/EffectInstance.
+// Populated lazily on first use (no JNI_OnLoad to keep this translation unit
+// self-contained alongside native_player.cc's own JNI_OnLoad). ADR-0012
+// records the deliberate deviation from AVF's "primitives only over JNI"
+// precedent — the dataclass keeps Effect Instance from drowning in nested
+// arrays as 0020 keyframes / 0022 generative effects extend the shape.
+struct EffectInstanceJni {
+    jclass    cls         = nullptr;  // global ref
+    jfieldID  fid_name    = nullptr;
+    jfieldID  fid_keys    = nullptr;
+    jfieldID  fid_values  = nullptr;
+    bool      initialised = false;
+
+    bool ensure(JNIEnv* env) {
+        if (initialised) return true;
+        jclass local = env->FindClass(
+            "com/example/audio_video_framework_demo/EffectInstance");
+        if (!local) {
+            LOGE("FindClass(EffectInstance) failed");
+            if (env->ExceptionCheck()) env->ExceptionClear();
+            return false;
+        }
+        cls = static_cast<jclass>(env->NewGlobalRef(local));
+        env->DeleteLocalRef(local);
+        if (!cls) return false;
+        fid_name   = env->GetFieldID(cls, "name",        "Ljava/lang/String;");
+        fid_keys   = env->GetFieldID(cls, "paramKeys",   "[Ljava/lang/String;");
+        fid_values = env->GetFieldID(cls, "paramValues", "[[F");
+        if (!fid_name || !fid_keys || !fid_values) {
+            LOGE("EffectInstance fields not found (name=%p keys=%p vals=%p)",
+                 fid_name, fid_keys, fid_values);
+            if (env->ExceptionCheck()) env->ExceptionClear();
+            return false;
+        }
+        initialised = true;
+        return true;
+    }
+};
+
+EffectInstanceJni& effect_jni() {
+    static EffectInstanceJni j;
+    return j;
+}
+
+// Read one EffectInstance jobject into avf::EffectInstance. Tolerates a null
+// or shape-broken instance by leaving `out` partially filled; the C++ side
+// validates effect names later.
+bool effect_instance_from_jobject(JNIEnv* env, jobject jinst,
+                                   avf::EffectInstance& out) {
+    if (!jinst) return false;
+    auto& j = effect_jni();
+    if (!j.ensure(env)) return false;
+
+    auto jname = static_cast<jstring>(env->GetObjectField(jinst, j.fid_name));
+    if (jname) {
+        const char* cname = env->GetStringUTFChars(jname, nullptr);
+        if (cname) {
+            out.name = cname;
+            env->ReleaseStringUTFChars(jname, cname);
+        }
+        env->DeleteLocalRef(jname);
+    }
+
+    auto jkeys = static_cast<jobjectArray>(env->GetObjectField(jinst, j.fid_keys));
+    auto jvals = static_cast<jobjectArray>(env->GetObjectField(jinst, j.fid_values));
+    if (!jkeys || !jvals) {
+        if (jkeys) env->DeleteLocalRef(jkeys);
+        if (jvals) env->DeleteLocalRef(jvals);
+        return true;  // empty params is fine — definition defaults apply
+    }
+    const jsize n = env->GetArrayLength(jkeys);
+    if (n != env->GetArrayLength(jvals)) {
+        LOGE("EffectInstance: paramKeys/Values length mismatch");
+        env->DeleteLocalRef(jkeys);
+        env->DeleteLocalRef(jvals);
+        return false;
+    }
+    for (jsize i = 0; i < n; ++i) {
+        auto jkey = static_cast<jstring>(env->GetObjectArrayElement(jkeys, i));
+        auto jval = static_cast<jfloatArray>(env->GetObjectArrayElement(jvals, i));
+        if (!jkey || !jval) {
+            if (jkey) env->DeleteLocalRef(jkey);
+            if (jval) env->DeleteLocalRef(jval);
+            continue;
+        }
+        std::string key;
+        if (const char* ck = env->GetStringUTFChars(jkey, nullptr)) {
+            key = ck;
+            env->ReleaseStringUTFChars(jkey, ck);
+        }
+        env->DeleteLocalRef(jkey);
+
+        const jsize fn = env->GetArrayLength(jval);
+        if (fn < 1 || fn > 4) {
+            LOGW("EffectInstance param '%s' has %d floats; skipping",
+                 key.c_str(), static_cast<int>(fn));
+            env->DeleteLocalRef(jval);
+            continue;
+        }
+        float buf[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        env->GetFloatArrayRegion(jval, 0, fn, buf);
+        env->DeleteLocalRef(jval);
+
+        avf::ParamValue pv;
+        pv.kind = static_cast<avf::ParamValue::Kind>(fn);
+        for (jsize k = 0; k < fn; ++k) pv.v[k] = buf[k];
+        out.params[std::move(key)] = pv;
+    }
+    env->DeleteLocalRef(jkeys);
+    env->DeleteLocalRef(jvals);
+    return true;
+}
+
+// Walk Object[] of EffectInstance, append each successfully decoded one to out.
+void effects_from_jarray(JNIEnv* env, jobjectArray jeffects,
+                         std::vector<avf::EffectInstance>& out) {
+    if (!jeffects) return;
+    const jsize n = env->GetArrayLength(jeffects);
+    out.reserve(out.size() + static_cast<size_t>(n));
+    for (jsize i = 0; i < n; ++i) {
+        jobject jinst = env->GetObjectArrayElement(jeffects, i);
+        if (!jinst) continue;
+        avf::EffectInstance inst;
+        if (effect_instance_from_jobject(env, jinst, inst)) {
+            out.push_back(std::move(inst));
+        }
+        env->DeleteLocalRef(jinst);
+    }
+}
+
+void wire_callbacks(Holder* h) {
+    avf::Editor* e = h->editor.get();
+
+    e->on_error([h](int code, const std::string& msg) {
+        avf::android::EnvAttacher att;
+        if (!att.ok()) return;
+        std::lock_guard<std::mutex> lk(h->cb_mu);
+        if (!h->listener || !h->on_error) return;
+        jstring jmsg = att.env()->NewStringUTF(msg.c_str());
+        att.env()->CallVoidMethod(h->listener, h->on_error,
+                                  static_cast<jint>(code), jmsg);
+        att.env()->DeleteLocalRef(jmsg);
+    });
+
+    e->on_eos([h]() {
+        avf::android::EnvAttacher att;
+        if (!att.ok()) return;
+        std::lock_guard<std::mutex> lk(h->cb_mu);
+        if (!h->listener || !h->on_eos) return;
+        att.env()->CallVoidMethod(h->listener, h->on_eos);
+    });
+
+    e->on_first_frame_rendered([h]() {
+        avf::android::EnvAttacher att;
+        if (!att.ok()) return;
+        std::lock_guard<std::mutex> lk(h->cb_mu);
+        if (!h->listener || !h->on_first_frame) return;
+        att.env()->CallVoidMethod(h->listener, h->on_first_frame);
+    });
+}
+
+}  // namespace
+
+extern "C" {
+
+#define JNI_FN(ret, name) \
+    JNIEXPORT ret JNICALL \
+    Java_com_example_audio_1video_1framework_1demo_NativeEditor_##name
+
+// --- lifetime --------------------------------------------------------------
+
+JNI_FN(jlong, nativeCreate)(JNIEnv* /*env*/, jobject /*self*/) {
+    auto* h = new Holder();
+    wire_callbacks(h);
+    LOGI("nativeCreate -> %p", h);
+    return reinterpret_cast<jlong>(h);
+}
+
+JNI_FN(void, nativeDestroy)(JNIEnv* env, jobject, jlong handle) {
+    auto* h = holder_of(handle);
+    if (!h) return;
+    {
+        std::lock_guard<std::mutex> lk(h->cb_mu);
+        if (h->listener) {
+            env->DeleteGlobalRef(h->listener);
+            h->listener = nullptr;
+        }
+    }
+    delete h;
+    LOGI("nativeDestroy %p", h);
+}
+
+JNI_FN(void, nativeSetListener)(JNIEnv* env, jobject, jlong handle,
+                                jobject listener) {
+    auto* h = holder_of(handle);
+    if (!h) return;
+    std::lock_guard<std::mutex> lk(h->cb_mu);
+
+    if (h->listener) {
+        env->DeleteGlobalRef(h->listener);
+        h->listener = nullptr;
+    }
+    if (!listener) {
+        h->on_error = h->on_eos = h->on_first_frame = nullptr;
+        h->on_export_progress = h->on_export_done = nullptr;
+        return;
+    }
+    h->listener = env->NewGlobalRef(listener);
+    jclass cls  = env->GetObjectClass(h->listener);
+    h->on_error           = env->GetMethodID(cls, "onError",              "(ILjava/lang/String;)V");
+    h->on_eos             = env->GetMethodID(cls, "onEos",                "()V");
+    h->on_first_frame     = env->GetMethodID(cls, "onFirstFrameRendered", "()V");
+    h->on_export_progress = env->GetMethodID(cls, "onExportProgress",     "(D)V");
+    h->on_export_done     = env->GetMethodID(cls, "onExportDone",         "(ZLjava/lang/String;)V");
+    if (!h->on_error || !h->on_eos || !h->on_first_frame ||
+        !h->on_export_progress || !h->on_export_done) {
+        LOGE("listener interface mismatch — some method IDs are null");
+    }
+}
+
+// --- configuration ---------------------------------------------------------
+
+JNI_FN(jboolean, nativeSetPreviewSurface)(JNIEnv* env, jobject, jlong handle,
+                                          jobject surface) {
+    auto* h = holder_of(handle);
+    if (!h) return JNI_FALSE;
+
+    ANativeWindow* new_win = surface
+        ? ANativeWindow_fromSurface(env, surface)
+        : nullptr;
+
+    // Offer the new window to the editor BEFORE touching our stashed ref. If
+    // the editor rejects it (e.g. set_preview_surface after prepare), the old
+    // window must stay alive — the editor's GL sink is still rendering to it.
+    // Committing first and only releasing the old ref on success avoids leaving
+    // the editor with a dangling window when the surface actually changes.
+    auto r = h->editor->set_preview_surface(new_win);
+    if (!r) {
+        LOGE("set_preview_surface failed: %s", r.error().message().c_str());
+        if (new_win) ANativeWindow_release(new_win);
+        return JNI_FALSE;
+    }
+
+    // Accepted: swap in the new ref and drop the old one.
+    ANativeWindow* old_win = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(h->win_mu);
+        old_win = h->preview_window;
+        h->preview_window = new_win;
+    }
+    if (old_win) ANativeWindow_release(old_win);
+    return JNI_TRUE;
+}
+
+// Adds one clip with the given uri + effects. P1 only supports one clip;
+// a second call returns NotSupported via the result.
+JNI_FN(jboolean, nativeAddClip)(JNIEnv* env, jobject, jlong handle,
+                                jstring juri, jobjectArray jeffects) {
+    auto* h = holder_of(handle);
+    if (!h || !juri) return JNI_FALSE;
+
+    const char* c = env->GetStringUTFChars(juri, nullptr);
+    std::string uri = c ? c : "";
+    env->ReleaseStringUTFChars(juri, c);
+
+    avf::ClipDescriptor clip;
+    clip.source_uri = std::move(uri);
+    effects_from_jarray(env, jeffects, clip.effects);
+
+    auto r = h->editor->add_clip(std::move(clip));
+    if (!r) {
+        LOGE("add_clip failed: %s", r.error().message().c_str());
+        return JNI_FALSE;
+    }
+    return JNI_TRUE;
+}
+
+// Adds one clip with explicit trim + timeline placement (issue 0012 multi-clip).
+// Times are microseconds; sourceOutUs < 0 means "to the end of the source"
+// (only valid for a single-clip timeline). source_in defaults to 0.
+JNI_FN(jboolean, nativeAddClipEx)(JNIEnv* env, jobject, jlong handle,
+                                  jstring juri, jobjectArray jeffects,
+                                  jlong sourceInUs, jlong sourceOutUs,
+                                  jlong timelineStartUs) {
+    auto* h = holder_of(handle);
+    if (!h || !juri) return JNI_FALSE;
+
+    const char* c = env->GetStringUTFChars(juri, nullptr);
+    std::string uri = c ? c : "";
+    env->ReleaseStringUTFChars(juri, c);
+
+    avf::ClipDescriptor clip;
+    clip.source_uri     = std::move(uri);
+    clip.source_in      = avf::ClockTime::from_microseconds(sourceInUs < 0 ? 0 : sourceInUs);
+    clip.source_out     = sourceOutUs < 0 ? avf::kClockTimeNone
+                                          : avf::ClockTime::from_microseconds(sourceOutUs);
+    clip.timeline_start = avf::ClockTime::from_microseconds(timelineStartUs < 0 ? 0
+                                                                                : timelineStartUs);
+    effects_from_jarray(env, jeffects, clip.effects);
+
+    auto r = h->editor->add_clip(std::move(clip));
+    if (!r) {
+        LOGE("add_clip(ex) failed: %s", r.error().message().c_str());
+        return JNI_FALSE;
+    }
+    return JNI_TRUE;
+}
+
+// Adds one clip with the full descriptor (issues 0013/0014/0024 — multi-track
+// audio + per-clip gain + per-clip video opacity + per-clip destination
+// rectangle). Same as nativeAddClipEx plus:
+//   - jtrackId: empty == implicit "track-0"; clips with the same id sequence
+//     on the same track and must not overlap; clips on different ids may
+//     overlap and are mixed (audio) / composited z-order (video).
+//   - jgain:    linear audio gain, 1.0 = unity, 0.0 = mute (no-op for video).
+//   - jopacity: video over-blend weight, 1.0 = fully opaque, 0.0 = fully
+//     transparent (no-op for audio).
+//   - jdstX/Y/W/H: normalised destination rectangle in [0..1] with top-left
+//     origin (issue 0024). {0,0,1,1} = full screen (default, identical to
+//     pre-0024). The clip's picture is stretched into the rect (no aspect
+//     preservation in MVP); ignored on the single-track preview path.
+JNI_FN(jboolean, nativeAddClipFull)(JNIEnv* env, jobject, jlong handle,
+                                    jstring juri, jobjectArray jeffects,
+                                    jlong sourceInUs, jlong sourceOutUs,
+                                    jlong timelineStartUs,
+                                    jstring jtrackId,
+                                    jfloat jgain, jfloat jopacity,
+                                    jfloat jdstX, jfloat jdstY,
+                                    jfloat jdstW, jfloat jdstH,
+                                    jdouble jspeed, jboolean jpitchFollow) {
+    auto* h = holder_of(handle);
+    if (!h || !juri) return JNI_FALSE;
+
+    const char* c = env->GetStringUTFChars(juri, nullptr);
+    std::string uri = c ? c : "";
+    env->ReleaseStringUTFChars(juri, c);
+
+    std::string track_id;
+    if (jtrackId) {
+        const char* tc = env->GetStringUTFChars(jtrackId, nullptr);
+        track_id = tc ? tc : "";
+        env->ReleaseStringUTFChars(jtrackId, tc);
+    }
+
+    avf::ClipDescriptor clip;
+    clip.track_id       = std::move(track_id);
+    clip.source_uri     = std::move(uri);
+    clip.source_in      = avf::ClockTime::from_microseconds(sourceInUs < 0 ? 0 : sourceInUs);
+    clip.source_out     = sourceOutUs < 0 ? avf::kClockTimeNone
+                                          : avf::ClockTime::from_microseconds(sourceOutUs);
+    clip.timeline_start = avf::ClockTime::from_microseconds(timelineStartUs < 0 ? 0
+                                                                                : timelineStartUs);
+    clip.gain           = jgain;
+    clip.opacity        = jopacity;
+    clip.dst_rect.x     = jdstX;
+    clip.dst_rect.y     = jdstY;
+    clip.dst_rect.w     = jdstW;
+    clip.dst_rect.h     = jdstH;
+    clip.speed          = jspeed;  // per-clip Speed (ADR-0017); clamped in prepare
+    clip.pitch_follow   = (jpitchFollow == JNI_TRUE);  // 声音变调 (M1-03)
+    effects_from_jarray(env, jeffects, clip.effects);
+
+    auto r = h->editor->add_clip(std::move(clip));
+    if (!r) {
+        LOGE("add_clip(full) failed: %s", r.error().message().c_str());
+        return JNI_FALSE;
+    }
+    return JNI_TRUE;
+}
+
+// Adds a time-ranged Effect Track span (issues 0017 / 0018 / 0019): while the
+// playhead is inside [startMs, endMs) `jeffect` re-processes either the whole
+// composite (Scope = global) or one specific track's picture pre-composite
+// (Scope = track:<id>). `jtrackId` names the OWNING effect track (auto-
+// declared if absent); `jtargetTrackId` selects the Scope — empty / null →
+// global; non-empty → must reference a declared media track. Times are ms.
+JNI_FN(jboolean, nativeAddEffectSpan)(JNIEnv* env, jobject, jlong handle,
+                                      jstring jtrackId, jobject jeffect,
+                                      jlong startMs, jlong endMs,
+                                      jstring jtargetTrackId) {
+    auto* h = holder_of(handle);
+    if (!h || !jeffect) return JNI_FALSE;
+
+    std::string track_id;
+    if (jtrackId) {
+        const char* tc = env->GetStringUTFChars(jtrackId, nullptr);
+        track_id = tc ? tc : "";
+        env->ReleaseStringUTFChars(jtrackId, tc);
+    }
+
+    std::string target_track_id;
+    if (jtargetTrackId) {
+        const char* tc = env->GetStringUTFChars(jtargetTrackId, nullptr);
+        target_track_id = tc ? tc : "";
+        env->ReleaseStringUTFChars(jtargetTrackId, tc);
+    }
+
+    avf::EffectInstance effect;
+    if (!effect_instance_from_jobject(env, jeffect, effect) ||
+        effect.name.empty()) {
+        LOGE("addEffectSpan: failed to decode EffectInstance");
+        return JNI_FALSE;
+    }
+
+    auto r = h->editor->add_effect_span(
+        track_id, std::move(effect),
+        avf::ClockTime::from_milliseconds(startMs),
+        avf::ClockTime::from_milliseconds(endMs),
+        target_track_id);
+    if (!r) {
+        LOGE("add_effect_span failed: %s", r.error().message().c_str());
+        return JNI_FALSE;
+    }
+    return JNI_TRUE;
+}
+
+// --- control ---------------------------------------------------------------
+
+#define SIMPLE_CTRL(name, method)                                          \
+JNI_FN(jboolean, name)(JNIEnv*, jobject, jlong handle) {                   \
+    auto* h = holder_of(handle);                                           \
+    if (!h) return JNI_FALSE;                                              \
+    auto r = h->editor->method();                                          \
+    if (!r) {                                                              \
+        LOGW(#method " failed: %s", r.error().message().c_str());          \
+        return JNI_FALSE;                                                  \
+    }                                                                      \
+    return JNI_TRUE;                                                       \
+}
+
+// Unified timeline API (ADR-0004): {prepare, play, pause, seek, step}.
+SIMPLE_CTRL(nativePlay,  play)
+SIMPLE_CTRL(nativePause, pause)
+#undef SIMPLE_CTRL
+
+// Frame-step while paused (issue 0007): step(+n) forward, step(-n) backward.
+JNI_FN(jboolean, nativeStep)(JNIEnv*, jobject, jlong handle, jint frames) {
+    auto* h = holder_of(handle);
+    if (!h) return JNI_FALSE;
+    auto r = h->editor->step(static_cast<int>(frames));
+    if (!r) {
+        LOGW("step(%d) failed: %s", static_cast<int>(frames),
+             r.error().message().c_str());
+        return JNI_FALSE;
+    }
+    return JNI_TRUE;
+}
+
+JNI_FN(jboolean, nativeSetProjectFps)(JNIEnv*, jobject, jlong handle, jint fps) {
+    auto* h = holder_of(handle);
+    if (!h) return JNI_FALSE;
+    auto r = h->editor->set_project_fps(static_cast<int>(fps));
+    if (!r) {
+        LOGW("set_project_fps(%d) failed: %s", static_cast<int>(fps),
+             r.error().message().c_str());
+        return JNI_FALSE;
+    }
+    return JNI_TRUE;
+}
+
+// --- timeline preview (ADR-0004: prepare() + frame-accurate seek()) --------
+//
+// prepare() builds the lean preview graph (audio master clock + GL sink for
+// presentation only) and spins up the timeline worker, which presents the
+// first frame at the clip's t_start. seek() then drives that worker to any
+// position; every seek lands on the exact frame via TrackSource.
+JNI_FN(jboolean, nativePrepare)(JNIEnv*, jobject, jlong handle) {
+    auto* h = holder_of(handle);
+    if (!h) return JNI_FALSE;
+    auto r = h->editor->prepare();
+    if (!r) {
+        LOGW("prepare failed: %s", r.error().message().c_str());
+        return JNI_FALSE;
+    }
+    return JNI_TRUE;
+}
+
+JNI_FN(jboolean, nativeSeek)(JNIEnv*, jobject, jlong handle, jlong position_ms,
+                             jboolean interactive) {
+    auto* h = holder_of(handle);
+    if (!h) return JNI_FALSE;
+    auto r = h->editor->seek(avf::ClockTime::from_milliseconds(position_ms),
+                             interactive == JNI_TRUE);
+    if (!r) {
+        LOGW("seek(%lld) failed: %s", static_cast<long long>(position_ms),
+             r.error().message().c_str());
+        return JNI_FALSE;
+    }
+    return JNI_TRUE;
+}
+
+JNI_FN(jlong, nativeDurationMs)(JNIEnv*, jobject, jlong handle) {
+    auto* h = holder_of(handle);
+    if (!h) return -1;
+    avf::ClockTime d = h->editor->duration();
+    if (!d.is_valid()) return -1;
+    return static_cast<jlong>(d.nanoseconds() / 1'000'000);
+}
+
+// Current playhead in ms, or -1 before the first frame lands. Cheap pull —
+// UI is expected to poll this on a ~200ms tick to drive the progress bar.
+JNI_FN(jlong, nativePositionMs)(JNIEnv*, jobject, jlong handle) {
+    auto* h = holder_of(handle);
+    if (!h) return -1;
+    avf::ClockTime p = h->editor->position();
+    if (!p.is_valid()) return -1;
+    return static_cast<jlong>(p.nanoseconds() / 1'000'000);
+}
+
+// --- Scrub Cache count (ADR-0013/0014/0015) --------------------------------
+//
+// The Scrub Cache is filled entirely in the C++ core now (ADR-0014 GPU
+// downscale + ADR-0015 sliding window); the demo just reads back the resident
+// count for telemetry / cold-start verification.
+
+JNI_FN(jlong, nativeScrubProxyCount)(JNIEnv*, jobject, jlong handle) {
+    auto* h = holder_of(handle);
+    if (!h) return 0;
+    return static_cast<jlong>(h->editor->scrub_proxy_count());
+}
+
+// --- export (ADR-0009 lockstep mp4) ----------------------------------------
+//
+// Kicks off the modal A/V export. start_export() flattens the clip descriptors,
+// tears down any live preview timeline, and runs the lockstep loops (video
+// frame-grid + audio block-grid) on the export worker. Both encoder src pads
+// feed a single multi-pad muxer that interleaves by PTS. Progress / done fire
+// on avf's notify thread (the Editor marshals them there), so we attach a
+// JNIEnv per call and hop to the listener; the Java side then marshals onto
+// the UI thread.
+JNI_FN(jboolean, nativeStartExport)(JNIEnv* env, jobject, jlong handle,
+                                    jstring jurl, jstring jcodec,
+                                    jint width, jint height, jint fps,
+                                    jint videoBitrate) {
+    auto* h = holder_of(handle);
+    if (!h || !jurl) return JNI_FALSE;
+
+    avf::ExportConfig cfg;
+    if (const char* c = env->GetStringUTFChars(jurl, nullptr)) {
+        cfg.output_url = c;
+        env->ReleaseStringUTFChars(jurl, c);
+    }
+    if (jcodec) {
+        if (const char* c = env->GetStringUTFChars(jcodec, nullptr)) {
+            if (*c) cfg.video_encoder = c;
+            env->ReleaseStringUTFChars(jcodec, c);
+        }
+    }
+    if (width  > 0) cfg.width         = width;
+    if (height > 0) cfg.height        = height;
+    if (fps    > 0) cfg.framerate     = fps;
+    if (videoBitrate > 0) cfg.video_bitrate = videoBitrate;
+
+    auto r = h->editor->start_export(
+        std::move(cfg),
+        [h](double p) {
+            avf::android::EnvAttacher att;
+            if (!att.ok()) return;
+            std::lock_guard<std::mutex> lk(h->cb_mu);
+            if (!h->listener || !h->on_export_progress) return;
+            att.env()->CallVoidMethod(h->listener, h->on_export_progress,
+                                      static_cast<jdouble>(p));
+        },
+        [h](bool ok_done, const std::string& msg) {
+            avf::android::EnvAttacher att;
+            if (!att.ok()) return;
+            std::lock_guard<std::mutex> lk(h->cb_mu);
+            if (!h->listener || !h->on_export_done) return;
+            jstring jmsg = att.env()->NewStringUTF(msg.c_str());
+            att.env()->CallVoidMethod(h->listener, h->on_export_done,
+                                      ok_done ? JNI_TRUE : JNI_FALSE, jmsg);
+            att.env()->DeleteLocalRef(jmsg);
+        });
+    if (!r) {
+        LOGE("start_export failed: %s", r.error().message().c_str());
+        return JNI_FALSE;
+    }
+    return JNI_TRUE;
+}
+
+// --- queries ---------------------------------------------------------------
+
+// Returns the list of built-in effect names as a String[]. Cheap enough
+// to construct a transient Editor here — available_effects() just walks
+// a static table inside the Android plugin.
+JNI_FN(jobjectArray, nativeAvailableEffects)(JNIEnv* env, jclass /*clazz*/) {
+    avf::Editor e;
+    auto names = e.available_effects();
+    jclass str_cls = env->FindClass("java/lang/String");
+    jobjectArray arr = env->NewObjectArray(static_cast<jsize>(names.size()),
+                                           str_cls, nullptr);
+    for (jsize i = 0; i < static_cast<jsize>(names.size()); ++i) {
+        jstring s = env->NewStringUTF(names[static_cast<size_t>(i)].c_str());
+        env->SetObjectArrayElement(arr, i, s);
+        env->DeleteLocalRef(s);
+    }
+    return arr;
+}
+
+}  // extern "C"

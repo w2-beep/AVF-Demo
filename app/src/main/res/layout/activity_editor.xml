@@ -1,0 +1,427 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:orientation="vertical"
+    android:padding="8dp"
+    tools:context=".EditorActivity">
+
+    <!-- Fixed-size preview: a fixed 225x400dp (9:16, matching the 720x1280
+         Project Resolution) SurfaceView. The container wraps the SurfaceView
+         exactly (wrap_content) and is centered horizontally, so there are NO
+         left/right black bars around it. The fixed size keeps the surface
+         stable when the clip list / soft keyboard reflows the layout (which used
+         to resize a weighted-height surface and drop the paused first frame). -->
+    <FrameLayout
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_gravity="center_horizontal">
+
+        <SurfaceView
+            android:id="@+id/video_surface"
+            android:layout_width="225dp"
+            android:layout_height="400dp" />
+    </FrameLayout>
+
+    <!-- Only the controls scroll. The preview SurfaceView above stays pinned
+         while the user edits clips / effects / seek fields. Keeping the
+         SurfaceView out of the ScrollView also avoids surface-position churn
+         during scroll, which can make paused preview frames flicker. -->
+    <ScrollView
+        android:layout_width="match_parent"
+        android:layout_height="0dp"
+        android:layout_weight="1"
+        android:fillViewport="true">
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="vertical">
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="horizontal">
+
+        <EditText
+            android:id="@+id/uri_input"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:hint="/sdcard/test.mp4"
+            android:text="/sdcard/test.mp4"
+            android:inputType="text"
+            android:imeOptions="actionDone"
+            android:singleLine="true"
+            android:autofillHints="" />
+
+        <Button
+            android:id="@+id/btn_browse"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="Browse" />
+    </LinearLayout>
+
+    <TextView
+        android:id="@+id/picked_text"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:textSize="11sp"
+        android:textColor="#888888"
+        android:visibility="gone" />
+
+    <!-- Multi-clip builder (issues 0012 / 0013 / 0014): trim the current source
+         and append it to the pending timeline. Row 1 is per-clip trim+spacing;
+         row 2 is per-clip mixing (track id + gain% + opacity%). Add as many
+         clips as you like, then Prepare.
+
+         track id: empty == implicit "track-0" (single track, sequential play).
+                   Different ids on overlapping timeline => audio mixed (0014)
+                   AND video composited z-order, later track on top (0013).
+                   Same id => clips must not overlap; gap renders silent/black.
+         gain%:    100 == unity, 0 == mute, 200 == +6dB (soft-limited in mix).
+         opa%:     video over-blend weight. 100 == fully opaque (overwrites
+                   lower track), 0 == fully transparent (lower track shows
+                   through). Picture-in-picture trick: put two clips on
+                   different tracks at the same start-ms, set the upper
+                   track's opa% to ~50.
+         gap ms:   added AFTER the previous clip on the SAME track (per-track
+                   end-of-timeline pointer). For overlap, set gap=0 and use a
+                   different track id (the second clip starts at that track's 0). -->
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="horizontal"
+        android:paddingTop="4dp">
+
+        <EditText
+            android:id="@+id/clip_in"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:hint="in ms"
+            android:inputType="number"
+            android:singleLine="true"
+            android:autofillHints="" />
+
+        <EditText
+            android:id="@+id/clip_out"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:hint="out ms"
+            android:inputType="number"
+            android:singleLine="true"
+            android:autofillHints="" />
+
+        <EditText
+            android:id="@+id/clip_gap"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:hint="gap ms"
+            android:inputType="number"
+            android:singleLine="true"
+            android:autofillHints="" />
+    </LinearLayout>
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="horizontal"
+        android:paddingTop="4dp">
+
+        <EditText
+            android:id="@+id/clip_track"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:hint="track (e.g. A)"
+            android:inputType="text"
+            android:singleLine="true"
+            android:autofillHints="" />
+
+        <EditText
+            android:id="@+id/clip_gain"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:hint="gain% (100)"
+            android:inputType="number"
+            android:singleLine="true"
+            android:autofillHints="" />
+
+        <EditText
+            android:id="@+id/clip_opacity"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:hint="opa% (100)"
+            android:inputType="number"
+            android:singleLine="true"
+            android:autofillHints="" />
+
+        <EditText
+            android:id="@+id/clip_speed"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:hint="speed (1.0)"
+            android:inputType="numberDecimal"
+            android:singleLine="true"
+            android:autofillHints="" />
+
+        <CheckBox
+            android:id="@+id/clip_pitch_follow"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:text="变调" />
+
+        <Button
+            android:id="@+id/btn_add_clip"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:text="Add clip" />
+    </LinearLayout>
+
+    <!-- Per-clip destination rectangle (issue 0024). Normalised [0..1],
+         top-left origin. Empty / "1,1" = full screen (default). For PIP at
+         the top-right with 5% margins, use "0.65,0.05,0.30,0.30". -->
+    <EditText
+        android:id="@+id/clip_dst_rect"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:hint="dst rect: x,y,w,h in [0..1]  (empty = full screen)"
+        android:inputType="text"
+        android:singleLine="true"
+        android:autofillHints=""
+        android:textSize="12sp" />
+
+    <TextView
+        android:id="@+id/clips_text"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:text="clips: (none — Prepare uses the URL above whole)"
+        android:textSize="11sp"
+        android:textColor="#aaaaaa"
+        android:typeface="monospace" />
+
+    <TextView
+        android:id="@+id/status_text"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:paddingTop="4dp"
+        android:paddingBottom="4dp"
+        android:text="idle"
+        android:textSize="12sp"
+        android:typeface="monospace" />
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="horizontal"
+        android:paddingTop="4dp">
+
+        <TextView
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:paddingEnd="4dp"
+            android:paddingRight="4dp"
+            android:text="Effect:"
+            android:textSize="12sp" />
+
+        <Spinner
+            android:id="@+id/effect_spinner"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1" />
+    </LinearLayout>
+
+    <!-- Effect Track span (issues 0017 / 0018): a timeline effect over a
+         time range. While the playhead is inside [start, end) the effect
+         chosen in the spinner above (e.g. grayscale) re-processes either:
+           - the WHOLE composite (Scope = global) — leave "fx target" empty
+           - ONE specific track's picture (Scope = track:<id>) — type that
+             track's id, e.g. "track-1", into "fx target" before Add. -->
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="horizontal"
+        android:paddingTop="4dp">
+
+        <EditText
+            android:id="@+id/clip_fx_start"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:hint="fx start ms"
+            android:inputType="number"
+            android:singleLine="true"
+            android:autofillHints="" />
+
+        <EditText
+            android:id="@+id/clip_fx_end"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:hint="fx end ms"
+            android:inputType="number"
+            android:singleLine="true"
+            android:autofillHints="" />
+
+        <EditText
+            android:id="@+id/clip_fx_target"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:hint="fx target (id, blank=global)"
+            android:inputType="text"
+            android:singleLine="true"
+            android:autofillHints="" />
+
+        <Button
+            android:id="@+id/btn_add_fx"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:text="Add FX span" />
+    </LinearLayout>
+
+    <TextView
+        android:id="@+id/fx_text"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:text="fx spans: (none)"
+        android:textSize="11sp"
+        android:textColor="#aaaaaa"
+        android:typeface="monospace" />
+
+    <SeekBar
+        android:id="@+id/scrub_bar"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:paddingTop="4dp"
+        android:enabled="false"
+        android:max="1000" />
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="horizontal"
+        android:paddingTop="4dp">
+
+        <Button
+            android:id="@+id/btn_prev_frame"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:enabled="false"
+            android:text="◀ Frame" />
+
+        <Button
+            android:id="@+id/btn_next_frame"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:enabled="false"
+            android:text="Frame ▶" />
+    </LinearLayout>
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="horizontal"
+        android:paddingTop="4dp">
+
+        <Button
+            android:id="@+id/btn_preview"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:text="Prepare" />
+
+        <Button
+            android:id="@+id/btn_pause"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:enabled="false"
+            android:text="Play" />
+
+        <Button
+            android:id="@+id/btn_stop"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:text="Stop" />
+    </LinearLayout>
+
+    <!-- Export (ADR-0009): video-only lockstep mp4. The fields below are the
+         export config — honoured exactly (true frame-rate / resolution
+         conversion). Prepare first (export reuses the editor's clip list and
+         tears the preview down), then tap Export. Output lands in the app's
+         external files dir; the done toast shows the path. codec: h264 or
+         hevc. Leave a field blank for its default (1280x720 @30, h264). -->
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="horizontal"
+        android:paddingTop="8dp">
+
+        <EditText
+            android:id="@+id/exp_w"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:hint="W 720"
+            android:inputType="number"
+            android:singleLine="true"
+            android:autofillHints="" />
+
+        <EditText
+            android:id="@+id/exp_h"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:hint="H 1280"
+            android:inputType="number"
+            android:singleLine="true"
+            android:autofillHints="" />
+
+        <EditText
+            android:id="@+id/exp_fps"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:hint="fps 30"
+            android:inputType="number"
+            android:singleLine="true"
+            android:autofillHints="" />
+
+        <EditText
+            android:id="@+id/exp_codec"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:hint="h264/hevc"
+            android:inputType="text"
+            android:singleLine="true"
+            android:autofillHints="" />
+    </LinearLayout>
+
+    <Button
+        android:id="@+id/btn_export"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:enabled="false"
+        android:paddingTop="4dp"
+        android:text="Export mp4" />
+
+        </LinearLayout>
+
+</ScrollView>
+
+</LinearLayout>

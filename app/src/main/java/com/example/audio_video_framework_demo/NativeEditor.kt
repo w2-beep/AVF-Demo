@@ -1,0 +1,316 @@
+package com.example.audio_video_framework_demo
+
+import android.view.Surface
+
+/**
+ * Thin Kotlin wrapper around the native avf::Editor (P1 scope: single
+ * clip preview with shader effects). Lifecycle mirrors [NativePlayer]:
+ *
+ *   val e = NativeEditor()
+ *   e.setListener(listener)
+ *   e.setPreviewSurface(surfaceView.holder.surface)
+ *   e.addClip("/sdcard/Movies/test.mp4", listOf(EffectInstance("grayscale")))
+ *   e.prepare()        // builds the graph, shows the first frame (paused)
+ *   e.seek(1_000)      // frame-accurate while paused
+ *   e.play()           // clock-paced; e.pause() to hold, e.step(±1) while paused
+ *   ...
+ *   e.release()
+ *
+ * Listener methods are invoked on avf's internal notify thread (NOT the
+ * main thread); marshal to the UI thread yourself when needed.
+ *
+ * Effect names come from [availableEffects]; unknown names will cause
+ * [prepare] to fail and trigger [Listener.onError] when the graph
+ * walks to PAUSED. Use [effectOf] to build [EffectInstance]s with
+ * per-instance param overrides:
+ *
+ *   effectOf("grayscale", "u_intensity" to floatArrayOf(0.5f))
+ */
+class NativeEditor {
+
+    interface Listener {
+        fun onError(code: Int, message: String) {}
+        fun onEos() {}
+        fun onFirstFrameRendered() {}
+
+        /**
+         * Export progress in [0, 1], fired repeatedly on avf's notify thread
+         * while [startExport] runs. Marshal to the UI thread before touching
+         * views.
+         */
+        fun onExportProgress(progress: Double) {}
+
+        /**
+         * Export finished. [success] is false on failure or cancellation;
+         * [message] is a human-readable status (e.g. "export complete" or the
+         * failure reason). Fires once per [startExport], on the notify thread.
+         */
+        fun onExportDone(success: Boolean, message: String) {}
+    }
+
+    private var handle: Long = nativeCreate()
+
+    fun setListener(listener: Listener?) {
+        check(handle != 0L) { "editor already released" }
+        nativeSetListener(handle, listener)
+    }
+
+    fun setPreviewSurface(surface: Surface?): Boolean {
+        check(handle != 0L) { "editor already released" }
+        return nativeSetPreviewSurface(handle, surface)
+    }
+
+    fun addClip(sourceUri: String, effects: List<EffectInstance> = emptyList()): Boolean {
+        check(handle != 0L) { "editor already released" }
+        return nativeAddClip(handle, sourceUri, effects.toTypedArray())
+    }
+
+    /**
+     * Add one clip with explicit trim + timeline placement (issue 0012
+     * multi-clip). Times are microseconds. [sourceOutUs] < 0 means "to the end
+     * of the source" (only valid for a single-clip timeline). Clips on one track
+     * must not overlap; gaps render black video + silent audio.
+     */
+    fun addClip(
+        sourceUri: String,
+        sourceInUs: Long,
+        sourceOutUs: Long,
+        timelineStartUs: Long,
+        effects: List<EffectInstance> = emptyList(),
+    ): Boolean {
+        check(handle != 0L) { "editor already released" }
+        return nativeAddClipEx(
+            handle, sourceUri, effects.toTypedArray(),
+            sourceInUs, sourceOutUs, timelineStartUs,
+        )
+    }
+
+    /**
+     * Full-descriptor add (issues 0013 / 0014 / 0024 — multi-track audio +
+     * per-clip gain + per-clip video opacity + per-clip destination
+     * rectangle). On top of [addClip(uri, in, out, ts)] this lets the caller
+     * pin the clip to a named track, attenuate it in the audio mix, weight
+     * it in the video over-blend, and place it at a sub-rect of the output:
+     *
+     *   - [trackId]: clips with the same id sequence on the same track and must
+     *     not overlap; clips with DIFFERENT ids may overlap on the timeline and
+     *     are summed (audio) / composited z-order (video — later track on top).
+     *     An empty string is the implicit "track-0" — single-track callers can
+     *     leave it.
+     *   - [gain]: linear audio gain in the canonical domain. 1.0 = unity, 0.0 =
+     *     mute. Values >1.0 are allowed but the mix is soft-limited downstream
+     *     so amplifying past clipping costs headroom rather than wrapping.
+     *   - [opacity]: video over-blend weight in [0, 1]. 1.0 = fully opaque
+     *     (overwrites lower tracks), 0.0 = fully transparent (lower tracks
+     *     show through). No-op on the audio side.
+     *   - [dstX] / [dstY] / [dstW] / [dstH]: normalised destination rectangle
+     *     in [0..1] with TOP-LEFT origin (issue 0024). Defaults are
+     *     `{0, 0, 1, 1}` (full screen) so existing callers see no change.
+     *     Top-right 30% PIP example: `dstX=0.65f, dstY=0.05f, dstW=0.30f,
+     *     dstH=0.30f`. The picture is stretched into the rect (no aspect
+     *     preservation in MVP). Ignored on the single-track preview path.
+     *
+     * Use this overload to test multi-track preview from the demo: give each
+     * clip a distinct [trackId] and an [opacity] < 1.0 (or a corner [dstX/Y]
+     * for proper PIP) on the upper track.
+     */
+    fun addClip(
+        sourceUri: String,
+        sourceInUs: Long,
+        sourceOutUs: Long,
+        timelineStartUs: Long,
+        trackId: String,
+        gain: Float,
+        opacity: Float,
+        effects: List<EffectInstance> = emptyList(),
+        dstX: Float = 0.0f,
+        dstY: Float = 0.0f,
+        dstW: Float = 1.0f,
+        dstH: Float = 1.0f,
+        speed: Double = 1.0,
+        pitchFollow: Boolean = false,
+    ): Boolean {
+        check(handle != 0L) { "editor already released" }
+        return nativeAddClipFull(
+            handle, sourceUri, effects.toTypedArray(),
+            sourceInUs, sourceOutUs, timelineStartUs,
+            trackId, gain, opacity,
+            dstX, dstY, dstW, dstH, speed, pitchFollow,
+        )
+    }
+
+    /**
+     * Add a time-ranged Effect Track span (issues 0017 / 0018 / 0019). While
+     * the playhead is inside `[startMs, endMs)` the [effect] re-processes
+     * either the WHOLE composited frame (Scope = global) or ONE specific
+     * track's picture before it is composited (Scope = track:<id>); outside
+     * the range it is a pass-through.
+     *
+     * - [trackId] names the OWNING effect track (auto-declared if absent).
+     *   Multiple spans on the same id stack on one effect track.
+     * - [targetTrackId] selects the [Scope][com.example.audio_video_framework_demo]
+     *   (ADR-0010, the 作用对象 axis):
+     *   - `""` (default) → `global`: re-process the final composite.
+     *   - non-empty       → `track:<id>`: re-process only that media track,
+     *     pre-composite. Must reference an already-declared media track
+     *     (validation is enforced; an unknown id makes the call return false).
+     *
+     * Use [effectOf] for per-instance param overrides, e.g.:
+     *
+     *   addEffectSpan(
+     *       effectOf("grayscale", "u_intensity" to floatArrayOf(0.5f)),
+     *       startMs = 0, endMs = 1000, targetTrackId = "pip",
+     *   )
+     */
+    fun addEffectSpan(
+        effect: EffectInstance,
+        startMs: Long,
+        endMs: Long,
+        trackId: String = "fx-0",
+        targetTrackId: String = "",
+    ): Boolean {
+        check(handle != 0L) { "editor already released" }
+        return nativeAddEffectSpan(
+            handle, trackId, effect, startMs, endMs, targetTrackId,
+        )
+    }
+
+    // --- Unified timeline API (ADR-0004) ----------------------------------
+    // prepare() builds the lean preview graph + timeline worker and presents
+    // the first frame at the clip's start (paused). seek() drives that worker
+    // to any position — frame-accurate while paused, auto-resuming while
+    // playing. play()/pause() are clock-paced play and instant-resume pause.
+    // step(±n) frame-steps while paused (paused-only; fails while playing).
+    fun prepare(): Boolean = nativePrepare(handle)
+    // interactive=true: proxy-immediate, smooth for continuous dragging.
+    // interactive=false: committed landing (tap / drag release) — briefly waits
+    // for the exact frame so the picture doesn't jump on settle (ADR-0013).
+    fun seek(positionMs: Long, interactive: Boolean = true): Boolean =
+        nativeSeek(handle, positionMs, interactive)
+    fun play():  Boolean = nativePlay(handle)
+    fun pause(): Boolean = nativePause(handle)
+    fun step(frames: Int): Boolean = nativeStep(handle, frames)
+
+    /** Composition rate (project fps) for preview playback (ADR-0011); default 30. */
+    fun setProjectFps(fps: Int): Boolean = nativeSetProjectFps(handle, fps)
+
+    /** Current clip duration in ms, or -1 if not prepared. */
+    fun durationMs(): Long = nativeDurationMs(handle)
+
+    /**
+     * Current playhead in ms, or -1 before the first frame lands. Cheap;
+     * UI is expected to poll this on a ~200ms tick to drive a progress
+     * bar. Safe to call from the main thread.
+     */
+    fun positionMs(): Long = nativePositionMs(handle)
+
+    /**
+     * Total resident proxies summed across all tracks (debug / fill progress).
+     * The fill itself runs entirely in the C++ core (ADR-0014/0015) and is
+     * gated by play/pause; the demo only reads this count.
+     */
+    fun scrubProxyCount(): Long {
+        if (handle == 0L) return 0L
+        return nativeScrubProxyCount(handle)
+    }
+
+    /**
+     * Start a modal, video-only export (ADR-0009). Requires at least one clip
+     * added (via [addClip]); a live preview timeline is torn down internally,
+     * so the preview is gone once export starts — re-[prepare] to preview
+     * again. Returns false if the export couldn't start (no clips, already
+     * running, empty url); otherwise progress / completion arrive via
+     * [Listener.onExportProgress] / [Listener.onExportDone].
+     *
+     * The config is honoured exactly (true frame-rate / resolution conversion):
+     * the timeline is resampled onto [fps] and blitted at [width]x[height].
+     * [codec] is "h264" (default) or "hevc"/"h265".
+     */
+    fun startExport(
+        outputUrl: String,
+        codec: String = "h264",
+        width: Int = 720,
+        height: Int = 1280,
+        fps: Int = 30,
+        videoBitrateBps: Int = 8_000_000,
+    ): Boolean {
+        check(handle != 0L) { "editor already released" }
+        return nativeStartExport(handle, outputUrl, codec, width, height, fps, videoBitrateBps)
+    }
+
+    /** Idempotent. After calling this the instance must not be used. */
+    fun release() {
+        if (handle != 0L) {
+            nativeSetListener(handle, null)
+            nativeSetPreviewSurface(handle, null)
+            nativeDestroy(handle)
+            handle = 0L
+        }
+    }
+
+    // --- JNI ---------------------------------------------------------------
+    private external fun nativeCreate(): Long
+    private external fun nativeDestroy(handle: Long)
+    private external fun nativeSetListener(handle: Long, listener: Listener?)
+    private external fun nativeSetPreviewSurface(handle: Long, surface: Surface?): Boolean
+    private external fun nativeAddClip(
+        handle: Long, sourceUri: String, effects: Array<EffectInstance>,
+    ): Boolean
+    private external fun nativeAddClipEx(
+        handle: Long, sourceUri: String, effects: Array<EffectInstance>,
+        sourceInUs: Long, sourceOutUs: Long, timelineStartUs: Long,
+    ): Boolean
+    @Suppress("LongParameterList")
+    private external fun nativeAddClipFull(
+        handle: Long, sourceUri: String, effects: Array<EffectInstance>,
+        sourceInUs: Long, sourceOutUs: Long, timelineStartUs: Long,
+        trackId: String, gain: Float, opacity: Float,
+        dstX: Float, dstY: Float, dstW: Float, dstH: Float,
+        speed: Double, pitchFollow: Boolean,
+    ): Boolean
+    private external fun nativeAddEffectSpan(
+        handle: Long, trackId: String, effect: EffectInstance,
+        startMs: Long, endMs: Long, targetTrackId: String,
+    ): Boolean
+    private external fun nativePrepare(handle: Long): Boolean
+    private external fun nativeSeek(
+        handle: Long, positionMs: Long, interactive: Boolean,
+    ): Boolean
+    private external fun nativePlay(handle: Long): Boolean
+    private external fun nativePause(handle: Long): Boolean
+    private external fun nativeStep(handle: Long, frames: Int): Boolean
+    private external fun nativeSetProjectFps(handle: Long, fps: Int): Boolean
+    private external fun nativeDurationMs(handle: Long): Long
+    private external fun nativePositionMs(handle: Long): Long
+    private external fun nativeScrubProxyCount(handle: Long): Long
+    private external fun nativeStartExport(
+        handle: Long, outputUrl: String, codec: String,
+        width: Int, height: Int, fps: Int, videoBitrateBps: Int,
+    ): Boolean
+
+    companion object {
+        init { System.loadLibrary("audio_video_framework_demo") }
+
+        /** Names suitable for [EffectInstance.name] (e.g. "grayscale", "invert"). */
+        @JvmStatic
+        fun availableEffects(): Array<String> = nativeAvailableEffects()
+
+        /**
+         * Convenience builder (issue 0019 / ADR-0012). Assembles the parallel
+         * `paramKeys` / `paramValues` arrays so callers don't have to:
+         *
+         *   effectOf("grayscale")                                  // no params
+         *   effectOf("grayscale", "u_intensity" to floatArrayOf(0.5f))
+         */
+        @JvmStatic
+        fun effectOf(name: String, vararg params: Pair<String, FloatArray>): EffectInstance {
+            if (params.isEmpty()) return EffectInstance(name)
+            val keys = Array(params.size) { params[it].first }
+            val vals = Array(params.size) { params[it].second }
+            return EffectInstance(name, keys, vals)
+        }
+
+        @JvmStatic
+        private external fun nativeAvailableEffects(): Array<String>
+    }
+}

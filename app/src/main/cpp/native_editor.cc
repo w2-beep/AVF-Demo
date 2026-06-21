@@ -479,6 +479,40 @@ JNI_FN(jboolean, nativeAddEffectSpan)(JNIEnv* env, jobject, jlong handle,
     return JNI_TRUE;
 }
 
+// Adds a boundary Transition (ADR-0029) between two adjacent clips on ONE
+// track. `jtrackId` names the track (empty / null == implicit "track-0");
+// `afterClipIndex` is the OUTGOING clip's index within that track's clips
+// ordered by timeline_start (the transition sits on its boundary with the
+// next clip). `kind` is the TransitionKind integer (1 == Dissolve, the only
+// v1 kind). `durationMs` is the window width straddling the boundary (D/2 on
+// each side). The full abut/fit/overrun validation runs at prepare() /
+// start_export() against the resolved clip set, so a bad pairing fails there
+// with a reason rather than here.
+JNI_FN(jboolean, nativeAddTransition)(JNIEnv* env, jobject, jlong handle,
+                                      jstring jtrackId, jint afterClipIndex,
+                                      jint kind, jlong durationMs) {
+    auto* h = holder_of(handle);
+    if (!h) return JNI_FALSE;
+
+    std::string track_id;
+    if (jtrackId) {
+        const char* tc = env->GetStringUTFChars(jtrackId, nullptr);
+        track_id = tc ? tc : "";
+        env->ReleaseStringUTFChars(jtrackId, tc);
+    }
+
+    auto r = h->editor->add_transition(
+        track_id,
+        static_cast<std::size_t>(afterClipIndex < 0 ? 0 : afterClipIndex),
+        static_cast<avf::TransitionKind>(kind),
+        avf::ClockTime::from_milliseconds(durationMs));
+    if (!r) {
+        LOGE("add_transition failed: %s", r.error().message().c_str());
+        return JNI_FALSE;
+    }
+    return JNI_TRUE;
+}
+
 // --- control ---------------------------------------------------------------
 
 #define SIMPLE_CTRL(name, method)                                          \

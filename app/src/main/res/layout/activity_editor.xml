@@ -299,6 +299,87 @@
         android:textColor="#aaaaaa"
         android:typeface="monospace" />
 
+    <!-- Boundary Transition (ADR-0029): a 剪映-style blend straddling the
+         boundary between two ADJACENT clips on the SAME track, no ripple.
+         To test: add TWO clips on one track first — type the SAME "track" id
+         for both (e.g. A) with gap=0 so they abut — then pick a kind below, set
+         "txn track" to that id, "after idx" to the OUTGOING clip's index on
+         that track (0 = first), a "dur ms" (e.g. 1000), and tap Add txn.
+         Long-press Add txn to clear the list. -->
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="horizontal"
+        android:paddingTop="4dp">
+
+        <TextView
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:paddingEnd="4dp"
+            android:paddingRight="4dp"
+            android:text="Transition:"
+            android:textSize="12sp" />
+
+        <Spinner
+            android:id="@+id/txn_kind_spinner"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1" />
+    </LinearLayout>
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="horizontal"
+        android:paddingTop="4dp">
+
+        <EditText
+            android:id="@+id/txn_track"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:hint="txn track (A)"
+            android:inputType="text"
+            android:singleLine="true"
+            android:autofillHints="" />
+
+        <EditText
+            android:id="@+id/txn_after"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:hint="after idx (0)"
+            android:inputType="number"
+            android:singleLine="true"
+            android:autofillHints="" />
+
+        <EditText
+            android:id="@+id/txn_dur"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:hint="dur ms (1000)"
+            android:inputType="number"
+            android:singleLine="true"
+            android:autofillHints="" />
+
+        <Button
+            android:id="@+id/btn_add_txn"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:text="Add txn" />
+    </LinearLayout>
+
+    <TextView
+        android:id="@+id/txn_text"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:text="transitions: (none)"
+        android:textSize="11sp"
+        android:textColor="#aaaaaa"
+        android:typeface="monospace" />
+
     <SeekBar
         android:id="@+id/scrub_bar"
         android:layout_width="match_parent"

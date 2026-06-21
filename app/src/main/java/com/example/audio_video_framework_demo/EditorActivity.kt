@@ -67,6 +67,12 @@ class EditorActivity : AppCompatActivity(), SurfaceHolder.Callback {
     private lateinit var clipFxTargetInput: EditText
     private lateinit var btnAddFx:          Button
     private lateinit var fxText:            TextView
+    private lateinit var txnKindSpinner:    Spinner
+    private lateinit var txnTrackInput:     EditText
+    private lateinit var txnAfterInput:     EditText
+    private lateinit var txnDurInput:       EditText
+    private lateinit var btnAddTxn:         Button
+    private lateinit var txnText:           TextView
     private lateinit var expWInput:         EditText
     private lateinit var expHInput:         EditText
     private lateinit var expFpsInput:       EditText
@@ -120,6 +126,19 @@ class EditorActivity : AppCompatActivity(), SurfaceHolder.Callback {
         val targetTrackId: String,
     )
     private val pendingSpans = mutableListOf<EffectSpanSpec>()
+
+    // One pending boundary Transition (ADR-0029): a dissolve straddling the
+    // boundary between the clip at [afterIndex] (outgoing) and the next clip on
+    // [trackId]. The two clips must abut on that track; [durMs] is the window
+    // width (D/2 each side). No ripple — total timeline length is unchanged.
+    private data class TransitionSpec(
+        val trackId: String,
+        val afterIndex: Int,
+        val durMs: Long,
+        val kind: Int,
+        val kindLabel: String,
+    )
+    private val pendingTransitions = mutableListOf<TransitionSpec>()
     // Running end of the timeline PER TRACK (us): the next clip on a track lands
     // after this track's previous clip (+gap), so different tracks accumulate
     // independently and clips on different tracks naturally start at the same
@@ -231,6 +250,15 @@ class EditorActivity : AppCompatActivity(), SurfaceHolder.Callback {
         clipFxTargetInput = findViewById(R.id.clip_fx_target)
         btnAddFx          = findViewById(R.id.btn_add_fx)
         fxText            = findViewById(R.id.fx_text)
+        txnKindSpinner    = findViewById(R.id.txn_kind_spinner)
+        txnTrackInput     = findViewById(R.id.txn_track)
+        txnAfterInput     = findViewById(R.id.txn_after)
+        txnDurInput       = findViewById(R.id.txn_dur)
+        btnAddTxn         = findViewById(R.id.btn_add_txn)
+        txnText           = findViewById(R.id.txn_text)
+        txnKindSpinner.adapter = ArrayAdapter(this,
+            android.R.layout.simple_spinner_dropdown_item,
+            NativeEditor.transitionKinds.map { it.first })
         expWInput         = findViewById(R.id.exp_w)
         expHInput         = findViewById(R.id.exp_h)
         expFpsInput       = findViewById(R.id.exp_fps)
@@ -280,6 +308,14 @@ class EditorActivity : AppCompatActivity(), SurfaceHolder.Callback {
             pendingSpans.clear()
             refreshFxText()
             statusText.text = "cleared fx spans"
+            true
+        }
+        btnAddTxn   .setOnClickListener { onAddTransition() }
+        btnAddTxn   .setOnLongClickListener {
+            if (editor != null) { toast("tap Stop first"); return@setOnLongClickListener true }
+            pendingTransitions.clear()
+            refreshTxnText()
+            statusText.text = "cleared transitions"
             true
         }
         btnPrepare  .setOnClickListener { onPrepare() }
@@ -544,6 +580,55 @@ class EditorActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 }
     }
 
+    // Append a boundary Transition (ADR-0029) between the clip at [after idx]
+    // (outgoing) and the next clip on [txn track]. Both clips must already be on
+    // the pending list, share the typed track id, and abut (gap=0). We sanity-
+    // check that locally so a tester gets immediate feedback; the core re-runs
+    // the full abut/fit validation at prepare and surfaces any failure there.
+    private fun onAddTransition() {
+        if (editor != null) { toast("tap Stop first to edit transitions"); return }
+        // Resolve the track id the same way onAddClip does: blank txn track maps
+        // to "track-0" (the implicit single track), matching the core's
+        // norm_track_id so the index lines up with what was added.
+        val typed   = txnTrackInput.text.toString().trim()
+        val trackId = if (typed.isNotEmpty()) typed else "track-0"
+        val after   = parseMs(txnAfterInput, 0L).toInt().coerceAtLeast(0)
+        val durMs   = parseMs(txnDurInput, 1000L)
+        if (durMs <= 0) { toast("transition dur must be > 0 ms"); return }
+
+        // The outgoing clip is `after` and the incoming is `after+1` within this
+        // track's clips ordered by timeline_start. Build that ordered view from
+        // the pending list so the index check matches the core's ordering.
+        val onTrack = pendingClips.filter { it.trackId == trackId }
+            .sortedBy { it.timelineStartUs }
+        if (onTrack.size < 2) {
+            toast("track '$trackId' needs ≥2 clips before a transition"); return
+        }
+        if (after + 1 > onTrack.size - 1) {
+            toast("after idx $after has no next clip on '$trackId' " +
+                  "(max ${onTrack.size - 2})"); return
+        }
+
+        val kinds = NativeEditor.transitionKinds
+        val sel   = txnKindSpinner.selectedItemPosition.coerceIn(0, kinds.size - 1)
+        val (kindLabel, kindInt) = kinds[sel]
+
+        pendingTransitions.add(TransitionSpec(trackId, after, durMs, kindInt, kindLabel))
+        refreshTxnText()
+        statusText.text =
+            "added transition ${pendingTransitions.size}: $trackId after #$after, $kindLabel ${durMs}ms"
+    }
+
+    private fun refreshTxnText() {
+        txnText.text = if (pendingTransitions.isEmpty())
+            "transitions: (none)"
+        else
+            "transitions (${pendingTransitions.size}):\n" +
+                pendingTransitions.joinToString("\n") {
+                    " • ${it.trackId} after #${it.afterIndex} · ${it.kindLabel} ${it.durMs}ms"
+                }
+    }
+
     private fun onPrepare() {
         if (editor != null) { toast("tap Stop first to re-prepare"); return }
         val source = resolveSource() ?: return
@@ -607,6 +692,17 @@ class EditorActivity : AppCompatActivity(), SurfaceHolder.Callback {
             }
         }
 
+        // Boundary Transitions (ADR-0029): add before prepare so the Compositor
+        // sees them when the timeline opens and prewarms their frozen frames.
+        // Stashed in the Editor, they apply to BOTH preview and export.
+        for (t in pendingTransitions) {
+            if (!e.addTransition(t.trackId, t.afterIndex, t.durMs, t.kind)) {
+                toast("addTransition failed: ${t.trackId} after #${t.afterIndex} " +
+                      "${t.kindLabel} ${t.durMs}ms")
+                e.release(); return
+            }
+        }
+
         if (!e.prepare()) {
             toast("prepare failed"); e.release(); return
         }
@@ -615,7 +711,8 @@ class EditorActivity : AppCompatActivity(), SurfaceHolder.Callback {
         playing  = false
         updateControls()
         val fxNote = if (pendingSpans.isEmpty()) "" else " · ${pendingSpans.size} fx span(s)"
-        statusText.text = "prepared · $summary$fxNote"
+        val txnNote = if (pendingTransitions.isEmpty()) "" else " · ${pendingTransitions.size} transition(s)"
+        statusText.text = "prepared · $summary$fxNote$txnNote"
         // Scrub-cache proxy fill happens entirely in the C++ core now: each
         // VideoTrack runs a dedicated decode source that downscales proxies on
         // the GPU (ADR-0014). The C++ side gates the fill on play/pause via

@@ -189,7 +189,8 @@ class NativeEditor {
      *   ordered by timeline_start; the transition sits between it and the next
      *   clip (so you need at least two abutting clips on that track).
      * - [durationMs]: the window width D (> 0). Clamped/validated at prepare.
-     * - [kind]: the blend; v1 ships [KIND_DISSOLVE] only.
+     * - [name]: the Transition Definition name (one of [availableTransitions]),
+     *   e.g. "dissolve", "wipe-right" (ADR-0030).
      *
      * Call before [prepare]. The clips-must-abut / window-must-fit validation
      * runs at [prepare] / [startExport], so an impossible pairing returns true
@@ -199,10 +200,10 @@ class NativeEditor {
         trackId: String,
         afterClipIndex: Int,
         durationMs: Long,
-        kind: Int = KIND_DISSOLVE,
+        name: String = "dissolve",
     ): Boolean {
         check(handle != 0L) { "editor already released" }
-        return nativeAddTransition(handle, trackId, afterClipIndex, kind, durationMs)
+        return nativeAddTransition(handle, trackId, afterClipIndex, name, durationMs)
     }
 
     // --- Unified timeline API (ADR-0004) ----------------------------------
@@ -304,7 +305,7 @@ class NativeEditor {
     ): Boolean
     private external fun nativeAddTransition(
         handle: Long, trackId: String, afterClipIndex: Int,
-        kind: Int, durationMs: Long,
+        name: String, durationMs: Long,
     ): Boolean
     private external fun nativePrepare(handle: Long): Boolean
     private external fun nativeSeek(
@@ -325,28 +326,18 @@ class NativeEditor {
     companion object {
         init { System.loadLibrary("audio_video_framework_demo") }
 
-        /** TransitionKind::kDissolve (ADR-0029) — the default blend. */
-        const val KIND_DISSOLVE = 1
-
-        /**
-         * Selectable transition kinds for a UI picker: display label → the
-         * [TransitionKind] ordinal passed straight to [addTransition]. This
-         * MIRRORS the C++ enum in `avf/core/transition.h` — keep the integers
-         * in sync (append, never renumber).
-         */
-        @JvmStatic
-        val transitionKinds: List<Pair<String, Int>> = listOf(
-            "Dissolve 溶解" to 1,
-            "Fade 淡入黑"   to 2,
-            "Wipe → 右扫"   to 3,
-            "Wipe ← 左扫"   to 4,
-            "Wipe ↓ 下扫"   to 5,
-            "Wipe ↑ 上扫"   to 6,
-        )
-
         /** Names suitable for [EffectInstance.name] (e.g. "grayscale", "invert"). */
         @JvmStatic
         fun availableEffects(): Array<String> = nativeAvailableEffects()
+
+        /**
+         * Transition Definition names suitable for [addTransition] (ADR-0030),
+         * e.g. "dissolve", "fade", "wipe-right". Sourced from the C++ catalogue
+         * (builtin_transitions), so the picker stays in sync with no hardcoded
+         * list to renumber.
+         */
+        @JvmStatic
+        fun availableTransitions(): Array<String> = nativeAvailableTransitions()
 
         /**
          * Convenience builder (issue 0019 / ADR-0012). Assembles the parallel
@@ -365,5 +356,8 @@ class NativeEditor {
 
         @JvmStatic
         private external fun nativeAvailableEffects(): Array<String>
+
+        @JvmStatic
+        private external fun nativeAvailableTransitions(): Array<String>
     }
 }

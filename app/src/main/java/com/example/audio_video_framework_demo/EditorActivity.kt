@@ -135,10 +135,13 @@ class EditorActivity : AppCompatActivity(), SurfaceHolder.Callback {
         val trackId: String,
         val afterIndex: Int,
         val durMs: Long,
-        val kind: Int,
-        val kindLabel: String,
+        val name: String,
     )
     private val pendingTransitions = mutableListOf<TransitionSpec>()
+    // Transition Definition names from the C++ catalogue (ADR-0030); the spinner
+    // lists exactly these, so adding a definition surfaces it with no UI change.
+    private val transitionNames: List<String> =
+        NativeEditor.availableTransitions().toList()
     // Running end of the timeline PER TRACK (us): the next clip on a track lands
     // after this track's previous clip (+gap), so different tracks accumulate
     // independently and clips on different tracks naturally start at the same
@@ -258,7 +261,7 @@ class EditorActivity : AppCompatActivity(), SurfaceHolder.Callback {
         txnText           = findViewById(R.id.txn_text)
         txnKindSpinner.adapter = ArrayAdapter(this,
             android.R.layout.simple_spinner_dropdown_item,
-            NativeEditor.transitionKinds.map { it.first })
+            transitionNames)
         expWInput         = findViewById(R.id.exp_w)
         expHInput         = findViewById(R.id.exp_h)
         expFpsInput       = findViewById(R.id.exp_fps)
@@ -609,14 +612,14 @@ class EditorActivity : AppCompatActivity(), SurfaceHolder.Callback {
                   "(max ${onTrack.size - 2})"); return
         }
 
-        val kinds = NativeEditor.transitionKinds
-        val sel   = txnKindSpinner.selectedItemPosition.coerceIn(0, kinds.size - 1)
-        val (kindLabel, kindInt) = kinds[sel]
+        if (transitionNames.isEmpty()) { toast("no transition definitions"); return }
+        val sel  = txnKindSpinner.selectedItemPosition.coerceIn(0, transitionNames.size - 1)
+        val name = transitionNames[sel]
 
-        pendingTransitions.add(TransitionSpec(trackId, after, durMs, kindInt, kindLabel))
+        pendingTransitions.add(TransitionSpec(trackId, after, durMs, name))
         refreshTxnText()
         statusText.text =
-            "added transition ${pendingTransitions.size}: $trackId after #$after, $kindLabel ${durMs}ms"
+            "added transition ${pendingTransitions.size}: $trackId after #$after, $name ${durMs}ms"
     }
 
     private fun refreshTxnText() {
@@ -625,7 +628,7 @@ class EditorActivity : AppCompatActivity(), SurfaceHolder.Callback {
         else
             "transitions (${pendingTransitions.size}):\n" +
                 pendingTransitions.joinToString("\n") {
-                    " • ${it.trackId} after #${it.afterIndex} · ${it.kindLabel} ${it.durMs}ms"
+                    " • ${it.trackId} after #${it.afterIndex} · ${it.name} ${it.durMs}ms"
                 }
     }
 
@@ -696,9 +699,9 @@ class EditorActivity : AppCompatActivity(), SurfaceHolder.Callback {
         // sees them when the timeline opens and prewarms their frozen frames.
         // Stashed in the Editor, they apply to BOTH preview and export.
         for (t in pendingTransitions) {
-            if (!e.addTransition(t.trackId, t.afterIndex, t.durMs, t.kind)) {
+            if (!e.addTransition(t.trackId, t.afterIndex, t.durMs, t.name)) {
                 toast("addTransition failed: ${t.trackId} after #${t.afterIndex} " +
-                      "${t.kindLabel} ${t.durMs}ms")
+                      "${t.name} ${t.durMs}ms")
                 e.release(); return
             }
         }

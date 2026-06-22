@@ -45,6 +45,8 @@ struct Holder {
     jmethodID       on_first_frame     = nullptr;
     jmethodID       on_export_progress = nullptr;
     jmethodID       on_export_done     = nullptr;
+    jmethodID       on_reverse_progress = nullptr;  // 倒放物化 (ADR-0031)
+    jmethodID       on_reverse_done     = nullptr;
 
     std::mutex      win_mu;
     ANativeWindow*  preview_window  = nullptr;
@@ -268,6 +270,7 @@ JNI_FN(void, nativeSetListener)(JNIEnv* env, jobject, jlong handle,
     if (!listener) {
         h->on_error = h->on_eos = h->on_first_frame = nullptr;
         h->on_export_progress = h->on_export_done = nullptr;
+        h->on_reverse_progress = h->on_reverse_done = nullptr;
         return;
     }
     h->listener = env->NewGlobalRef(listener);
@@ -277,8 +280,11 @@ JNI_FN(void, nativeSetListener)(JNIEnv* env, jobject, jlong handle,
     h->on_first_frame     = env->GetMethodID(cls, "onFirstFrameRendered", "()V");
     h->on_export_progress = env->GetMethodID(cls, "onExportProgress",     "(D)V");
     h->on_export_done     = env->GetMethodID(cls, "onExportDone",         "(ZLjava/lang/String;)V");
+    h->on_reverse_progress = env->GetMethodID(cls, "onReverseProgress",   "(D)V");
+    h->on_reverse_done     = env->GetMethodID(cls, "onReverseDone",       "(ZLjava/lang/String;)V");
     if (!h->on_error || !h->on_eos || !h->on_first_frame ||
-        !h->on_export_progress || !h->on_export_done) {
+        !h->on_export_progress || !h->on_export_done ||
+        !h->on_reverse_progress || !h->on_reverse_done) {
         LOGE("listener interface mismatch — some method IDs are null");
     }
 }
@@ -393,7 +399,8 @@ JNI_FN(jboolean, nativeAddClipFull)(JNIEnv* env, jobject, jlong handle,
                                     jfloat jdstX, jfloat jdstY,
                                     jfloat jdstW, jfloat jdstH,
                                     jdouble jspeed, jboolean jpitchFollow,
-                                    jlong jfreezeDurationUs) {
+                                    jlong jfreezeDurationUs,
+                                    jboolean jreversed) {
     auto* h = holder_of(handle);
     if (!h || !juri) return JNI_FALSE;
 
@@ -429,6 +436,9 @@ JNI_FN(jboolean, nativeAddClipFull)(JNIEnv* env, jobject, jlong handle,
     clip.freeze_duration = jfreezeDurationUs > 0
                                ? avf::ClockTime::from_microseconds(jfreezeDurationUs)
                                : avf::kClockTimeNone;
+    // Reverse (倒放, ADR-0031): play this clip's span backwards via a reversed
+    // rendition (materialize_reversals must run before prepare).
+    clip.reversed       = (jreversed == JNI_TRUE);
     effects_from_jarray(env, jeffects, clip.effects);
 
     auto r = h->editor->add_clip(std::move(clip));
@@ -685,6 +695,54 @@ JNI_FN(jboolean, nativeStartExport)(JNIEnv* env, jobject, jlong handle,
         });
     if (!r) {
         LOGE("start_export failed: %s", r.error().message().c_str());
+        return JNI_FALSE;
+    }
+    return JNI_TRUE;
+}
+
+// --- Reverse (倒放, ADR-0031) ----------------------------------------------
+
+JNI_FN(jboolean, nativeSetWorkDir)(JNIEnv* env, jobject, jlong handle,
+                                   jstring jdir) {
+    auto* h = holder_of(handle);
+    if (!h || !jdir) return JNI_FALSE;
+    std::string dir;
+    if (const char* c = env->GetStringUTFChars(jdir, nullptr)) {
+        dir = c;
+        env->ReleaseStringUTFChars(jdir, c);
+    }
+    auto r = h->editor->set_work_dir(std::move(dir));
+    if (!r) {
+        LOGE("set_work_dir failed: %s", r.error().message().c_str());
+        return JNI_FALSE;
+    }
+    return JNI_TRUE;
+}
+
+JNI_FN(jboolean, nativeMaterializeReversals)(JNIEnv* env, jobject, jlong handle) {
+    auto* h = holder_of(handle);
+    if (!h) return JNI_FALSE;
+    auto r = h->editor->materialize_reversals(
+        [h](double p) {
+            avf::android::EnvAttacher att;
+            if (!att.ok()) return;
+            std::lock_guard<std::mutex> lk(h->cb_mu);
+            if (!h->listener || !h->on_reverse_progress) return;
+            att.env()->CallVoidMethod(h->listener, h->on_reverse_progress,
+                                      static_cast<jdouble>(p));
+        },
+        [h](bool ok_done, const std::string& msg) {
+            avf::android::EnvAttacher att;
+            if (!att.ok()) return;
+            std::lock_guard<std::mutex> lk(h->cb_mu);
+            if (!h->listener || !h->on_reverse_done) return;
+            jstring jmsg = att.env()->NewStringUTF(msg.c_str());
+            att.env()->CallVoidMethod(h->listener, h->on_reverse_done,
+                                      ok_done ? JNI_TRUE : JNI_FALSE, jmsg);
+            att.env()->DeleteLocalRef(jmsg);
+        });
+    if (!r) {
+        LOGE("materialize_reversals failed: %s", r.error().message().c_str());
         return JNI_FALSE;
     }
     return JNI_TRUE;

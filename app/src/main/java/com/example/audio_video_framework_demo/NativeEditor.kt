@@ -46,6 +46,21 @@ class NativeEditor {
          * failure reason). Fires once per [startExport], on the notify thread.
          */
         fun onExportDone(success: Boolean, message: String) {}
+
+        /**
+         * Reverse materialization progress in [0, 1] across all pending
+         * reversed renditions (倒放, ADR-0031). Fired on the notify thread
+         * while [materializeReversals] runs.
+         */
+        fun onReverseProgress(progress: Double) {}
+
+        /**
+         * Reverse materialization finished. [success] is false on failure or
+         * cancellation; [message] is a status string. After success the
+         * reversed renditions are cached and [prepare] will accept reversed
+         * clips. Fires once per [materializeReversals], on the notify thread.
+         */
+        fun onReverseDone(success: Boolean, message: String) {}
     }
 
     private var handle: Long = nativeCreate()
@@ -133,6 +148,10 @@ class NativeEditor {
         // the frame at [sourceInUs] for this many microseconds; [sourceOutUs] /
         // [speed] are ignored. <= 0 (default) = an ordinary clip.
         freezeDurationUs: Long = -1,
+        // Reverse (倒放, ADR-0031). true plays this clip's span backwards via a
+        // reversed rendition; [materializeReversals] must run (and finish) before
+        // [prepare]. Ignored for a Freeze clip.
+        reversed: Boolean = false,
     ): Boolean {
         check(handle != 0L) { "editor already released" }
         return nativeAddClipFull(
@@ -140,7 +159,7 @@ class NativeEditor {
             sourceInUs, sourceOutUs, timelineStartUs,
             trackId, gain, opacity,
             dstX, dstY, dstW, dstH, speed, pitchFollow,
-            freezeDurationUs,
+            freezeDurationUs, reversed,
         )
     }
 
@@ -274,6 +293,27 @@ class NativeEditor {
         return nativeStartExport(handle, outputUrl, codec, width, height, fps, videoBitrateBps)
     }
 
+    /**
+     * Where the engine writes reversed renditions (倒放, ADR-0031). Pass a
+     * writable, host-owned dir (e.g. `context.cacheDir.absolutePath`). Set
+     * before [materializeReversals] / [prepare] when any clip is reversed.
+     */
+    fun setWorkDir(dir: String): Boolean {
+        check(handle != 0L) { "editor already released" }
+        return nativeSetWorkDir(handle, dir)
+    }
+
+    /**
+     * Produce a reversed rendition for every reversed clip that lacks one
+     * (async). Progress / completion arrive via [Listener.onReverseProgress] /
+     * [Listener.onReverseDone]; call [prepare] only AFTER onReverseDone(true).
+     * Returns false if it couldn't start (no work dir / already running).
+     */
+    fun materializeReversals(): Boolean {
+        check(handle != 0L) { "editor already released" }
+        return nativeMaterializeReversals(handle)
+    }
+
     /** Idempotent. After calling this the instance must not be used. */
     fun release() {
         if (handle != 0L) {
@@ -303,7 +343,7 @@ class NativeEditor {
         trackId: String, gain: Float, opacity: Float,
         dstX: Float, dstY: Float, dstW: Float, dstH: Float,
         speed: Double, pitchFollow: Boolean,
-        freezeDurationUs: Long,
+        freezeDurationUs: Long, reversed: Boolean,
     ): Boolean
     private external fun nativeAddEffectSpan(
         handle: Long, trackId: String, effect: EffectInstance,
@@ -328,6 +368,8 @@ class NativeEditor {
         handle: Long, outputUrl: String, codec: String,
         width: Int, height: Int, fps: Int, videoBitrateBps: Int,
     ): Boolean
+    private external fun nativeSetWorkDir(handle: Long, dir: String): Boolean
+    private external fun nativeMaterializeReversals(handle: Long): Boolean
 
     companion object {
         init { System.loadLibrary("audio_video_framework_demo") }

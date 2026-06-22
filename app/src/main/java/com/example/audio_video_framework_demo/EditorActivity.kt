@@ -53,6 +53,7 @@ class EditorActivity : AppCompatActivity(), SurfaceHolder.Callback {
     private lateinit var btnNextFrame:   Button
     private lateinit var freezeDurInput: EditText
     private lateinit var btnFreeze:      Button
+    private lateinit var btnReverse:     Button
     private lateinit var clipInInput:    EditText
     private lateinit var clipOutInput:   EditText
     private lateinit var clipGapInput:   EditText
@@ -117,6 +118,9 @@ class EditorActivity : AppCompatActivity(), SurfaceHolder.Callback {
         // the frame at [sourceInUs] for this many µs; [sourceOutUs] / [speed]
         // are ignored. 0 (default) = an ordinary clip. Produced by onFreeze().
         val freezeDurationUs: Long = 0L,
+        // Reverse (倒放, ADR-0031). true plays this clip's span backwards via a
+        // reversed rendition; materializeReversals() must finish before prepare.
+        val reversed: Boolean = false,
     )
     private val pendingClips = mutableListOf<ClipSpec>()
 
@@ -166,6 +170,11 @@ class EditorActivity : AppCompatActivity(), SurfaceHolder.Callback {
     private var prepared    = false
     private var playing     = false
     private var exporting   = false
+    // Reverse (倒放, ADR-0031). A transient editor that materializes reversed
+    // renditions before prepare; kept alive across the async job and released in
+    // onReverseDone. `reversing` gates the controls while it runs.
+    private var reverseEditor: NativeEditor? = null
+    private var reversing   = false
     private var durationMs   = 0L
     // True while the user's finger owns the seek bar, so the position ticker
     // doesn't fight the drag.
@@ -245,6 +254,7 @@ class EditorActivity : AppCompatActivity(), SurfaceHolder.Callback {
         btnNextFrame  = findViewById(R.id.btn_next_frame)
         freezeDurInput = findViewById(R.id.freeze_dur)
         btnFreeze     = findViewById(R.id.btn_freeze)
+        btnReverse    = findViewById(R.id.btn_reverse)
         clipInInput      = findViewById(R.id.clip_in)
         clipOutInput     = findViewById(R.id.clip_out)
         clipGapInput     = findViewById(R.id.clip_gap)
@@ -310,6 +320,7 @@ class EditorActivity : AppCompatActivity(), SurfaceHolder.Callback {
             pendingClips.clear()
             trackEndUs.clear()
             refreshClipsText()
+            updateControls()   // Reverse button greys out on an empty list.
             statusText.text = "cleared clip list"
             true
         }
@@ -346,6 +357,11 @@ class EditorActivity : AppCompatActivity(), SurfaceHolder.Callback {
 
         // One-tap Freeze (定格, ADR-0032): paused-only, like frame step.
         btnFreeze.setOnClickListener { onFreeze() }
+
+        // Reverse (倒放, ADR-0031): marks every pending clip reversed, then
+        // materializes the reversed renditions (async) and auto-prepares when
+        // done. Pre-prepare (it builds its own transient editor).
+        btnReverse.setOnClickListener { onReverse() }
 
         // Drag the bar to seek. ADR-0013 / issue 0026: seek() is non-blocking
         // and convergent — every drag event issues one seek; the C++ side
@@ -418,8 +434,12 @@ class EditorActivity : AppCompatActivity(), SurfaceHolder.Callback {
         // Export needs a prepared editor (it reuses its clip list) but tears the
         // preview down, so it's disabled while playing and while a job runs.
         btnExport.isEnabled    = prepared && !playing && !exporting
-        btnPrepare.isEnabled   = !exporting
+        btnPrepare.isEnabled   = !exporting && !reversing
         btnStop.isEnabled      = !exporting
+        // Reverse sets up renditions BEFORE prepare from the pending clip list,
+        // so it needs a not-yet-prepared editor and at least one pending clip.
+        btnReverse.isEnabled   = editor == null && !exporting && !reversing &&
+            pendingClips.isNotEmpty()
         if (!prepared) scrubBar.progress = 0
     }
 
@@ -556,6 +576,9 @@ class EditorActivity : AppCompatActivity(), SurfaceHolder.Callback {
                                   gain, opacity, effect, label,
                                   dstX, dstY, dstW, dstH, speed, pitchFollow))
         refreshClipsText()
+        // Refresh control state — the Reverse button enables on a non-empty
+        // pending clip list (it sets up renditions before Prepare).
+        updateControls()
         statusText.text = "added clip ${pendingClips.size}: $label"
     }
 
@@ -652,6 +675,10 @@ class EditorActivity : AppCompatActivity(), SurfaceHolder.Callback {
 
         val e = NativeEditor()
         e.setListener(editorListener)
+        // Work dir for reversed renditions (倒放, ADR-0031). Harmless if no clip
+        // is reversed; required so prepare() can map a reversed clip to its
+        // cached rendition (produced earlier by materializeReversals()).
+        e.setWorkDir(cacheDir.absolutePath)
         if (!e.setPreviewSurface(surfaceView.holder.surface)) {
             toast("setPreviewSurface failed"); e.release(); return
         }
@@ -682,6 +709,7 @@ class EditorActivity : AppCompatActivity(), SurfaceHolder.Callback {
                     speed = c.speed,
                     pitchFollow = c.pitchFollow,
                     freezeDurationUs = c.freezeDurationUs,
+                    reversed = c.reversed,
                 )
                 if (!ok) { toast("addClip failed: ${c.label}"); e.release(); return }
             }
@@ -829,6 +857,48 @@ class EditorActivity : AppCompatActivity(), SurfaceHolder.Callback {
         }, 80L)
     }
 
+    // Reverse (倒放, ADR-0031). Mark every pending clip reversed, then kick off
+    // an async materialization of the reversed renditions on a transient editor.
+    // When onReverseDone(true) fires we release it and auto-Prepare, so the
+    // preview plays each clip's span backwards. Demo-grade: reverses the WHOLE
+    // pending timeline (every clip), not a single selection.
+    private fun onReverse() {
+        if (editor != null) { toast("tap Stop first"); return }
+        if (reversing) { toast("reversing… wait"); return }
+        if (pendingClips.isEmpty()) { toast("add clips first"); return }
+
+        // Flip reversed=true on every pending clip (freeze clips ignore it).
+        for (i in pendingClips.indices) {
+            pendingClips[i] = pendingClips[i].copy(reversed = true)
+        }
+        refreshClipsText()
+
+        val e = NativeEditor()
+        e.setListener(editorListener)
+        if (!e.setWorkDir(cacheDir.absolutePath)) {
+            toast("setWorkDir failed"); e.release(); return
+        }
+        // Add the clips so materialize_reversals can see which sources to reverse.
+        // No preview surface / prepare — this editor only produces renditions.
+        for (c in pendingClips) {
+            val ok = e.addClip(
+                c.source, c.sourceInUs, c.sourceOutUs, c.timelineStartUs,
+                c.trackId, c.gain, c.opacity, listOf(EffectInstance(c.effect)),
+                dstX = c.dstX, dstY = c.dstY, dstW = c.dstW, dstH = c.dstH,
+                speed = c.speed, pitchFollow = c.pitchFollow,
+                freezeDurationUs = c.freezeDurationUs, reversed = c.reversed,
+            )
+            if (!ok) { toast("addClip failed: ${c.label}"); e.release(); return }
+        }
+        if (!e.materializeReversals()) {
+            toast("materializeReversals failed"); e.release(); return
+        }
+        reverseEditor = e
+        reversing = true
+        updateControls()
+        statusText.text = "reversing… 0%"
+    }
+
     // One-tap Freeze (定格, ADR-0032). At the paused playhead T, split the clip
     // under T on its track into up to three parts — before [in, srcAtT) | freeze
     // (holds srcAtT for N) | after [srcAtT, out) — and ripple the after part plus
@@ -946,6 +1016,11 @@ class EditorActivity : AppCompatActivity(), SurfaceHolder.Callback {
         mainHandler.removeCallbacks(repaintPreview)
         editor?.release()
         editor = null
+        // Cancel + release any in-flight reverse materialization (its native
+        // destructor signals cancel and joins the worker).
+        reverseEditor?.release()
+        reverseEditor = null
+        reversing = false
         prepared = false
         playing = false
         durationMs = 0L
@@ -1045,6 +1120,33 @@ class EditorActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 updateControls()
                 statusText.text = if (success) "export done · $message" else "export FAILED · $message"
                 toast(if (success) "export done: $message" else "export failed: $message")
+            }
+        }
+        override fun onReverseProgress(progress: Double) {
+            mainHandler.post {
+                if (!reversing) return@post
+                val pct = (progress * 100).toInt().coerceIn(0, 100)
+                statusText.text = "reversing… $pct%"
+            }
+        }
+        override fun onReverseDone(success: Boolean, message: String) {
+            mainHandler.post {
+                reversing = false
+                // Release the transient materialize editor (its only job is done).
+                reverseEditor?.release()
+                reverseEditor = null
+                if (success) {
+                    // Renditions are cached; auto-Prepare so the preview plays the
+                    // reversed clips. onPrepare builds a fresh editor that maps the
+                    // reversed clips to the cached renditions.
+                    statusText.text = "reversed · $message · preparing…"
+                    updateControls()
+                    onPrepare()
+                } else {
+                    updateControls()
+                    statusText.text = "reverse FAILED · $message"
+                    toast("reverse failed: $message")
+                }
             }
         }
     }

@@ -411,6 +411,32 @@
             android:text="Frame ▶" />
     </LinearLayout>
 
+    <!-- One-tap Freeze (定格, ADR-0032): at the paused playhead, split the clip
+         under it into before|freeze|after (the after part + later clips ripple
+         by the freeze duration), then re-Prepare and land on the frozen frame. -->
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="horizontal"
+        android:paddingTop="4dp">
+
+        <EditText
+            android:id="@+id/freeze_dur"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:inputType="number"
+            android:hint="freeze ms (2000)" />
+
+        <Button
+            android:id="@+id/btn_freeze"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:enabled="false"
+            android:text="定格 Freeze" />
+    </LinearLayout>
+
     <LinearLayout
         android:layout_width="match_parent"
         android:layout_height="wrap_content"

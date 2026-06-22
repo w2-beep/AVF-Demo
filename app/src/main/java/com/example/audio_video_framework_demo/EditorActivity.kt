@@ -51,6 +51,8 @@ class EditorActivity : AppCompatActivity(), SurfaceHolder.Callback {
     private lateinit var scrubBar:       SeekBar
     private lateinit var btnPrevFrame:   Button
     private lateinit var btnNextFrame:   Button
+    private lateinit var freezeDurInput: EditText
+    private lateinit var btnFreeze:      Button
     private lateinit var clipInInput:    EditText
     private lateinit var clipOutInput:   EditText
     private lateinit var clipGapInput:   EditText
@@ -111,6 +113,10 @@ class EditorActivity : AppCompatActivity(), SurfaceHolder.Callback {
         // preserved across Speed (default); true = pitch tracks Speed. Does not
         // affect timeline duration, so trackEndUs ripple is unchanged.
         val pitchFollow: Boolean = false,
+        // Freeze frame (定格, ADR-0032). > 0 makes this a Freeze clip: it holds
+        // the frame at [sourceInUs] for this many µs; [sourceOutUs] / [speed]
+        // are ignored. 0 (default) = an ordinary clip. Produced by onFreeze().
+        val freezeDurationUs: Long = 0L,
     )
     private val pendingClips = mutableListOf<ClipSpec>()
 
@@ -237,6 +243,8 @@ class EditorActivity : AppCompatActivity(), SurfaceHolder.Callback {
         scrubBar      = findViewById(R.id.scrub_bar)
         btnPrevFrame  = findViewById(R.id.btn_prev_frame)
         btnNextFrame  = findViewById(R.id.btn_next_frame)
+        freezeDurInput = findViewById(R.id.freeze_dur)
+        btnFreeze     = findViewById(R.id.btn_freeze)
         clipInInput      = findViewById(R.id.clip_in)
         clipOutInput     = findViewById(R.id.clip_out)
         clipGapInput     = findViewById(R.id.clip_gap)
@@ -336,6 +344,9 @@ class EditorActivity : AppCompatActivity(), SurfaceHolder.Callback {
         btnPrevFrame.setOnClickListener { stepFrame(-1) }
         btnNextFrame.setOnClickListener { stepFrame(+1) }
 
+        // One-tap Freeze (定格, ADR-0032): paused-only, like frame step.
+        btnFreeze.setOnClickListener { onFreeze() }
+
         // Drag the bar to seek. ADR-0013 / issue 0026: seek() is non-blocking
         // and convergent — every drag event issues one seek; the C++ side
         // shows a Proxy Frame instantly and converges to the exact decoded
@@ -401,6 +412,9 @@ class EditorActivity : AppCompatActivity(), SurfaceHolder.Callback {
         scrubBar.isEnabled     = prepared && !exporting
         btnPrevFrame.isEnabled = prepared && !playing && !exporting
         btnNextFrame.isEnabled = prepared && !playing && !exporting
+        // Freeze splits the clip under the paused playhead, so it needs the same
+        // prepared + paused state as frame stepping.
+        btnFreeze.isEnabled    = prepared && !playing && !exporting
         // Export needs a prepared editor (it reuses its clip list) but tears the
         // preview down, so it's disabled while playing and while a job runs.
         btnExport.isEnabled    = prepared && !playing && !exporting
@@ -667,6 +681,7 @@ class EditorActivity : AppCompatActivity(), SurfaceHolder.Callback {
                     dstW = c.dstW, dstH = c.dstH,
                     speed = c.speed,
                     pitchFollow = c.pitchFollow,
+                    freezeDurationUs = c.freezeDurationUs,
                 )
                 if (!ok) { toast("addClip failed: ${c.label}"); e.release(); return }
             }
@@ -812,6 +827,118 @@ class EditorActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 }
             }
         }, 80L)
+    }
+
+    // One-tap Freeze (定格, ADR-0032). At the paused playhead T, split the clip
+    // under T on its track into up to three parts — before [in, srcAtT) | freeze
+    // (holds srcAtT for N) | after [srcAtT, out) — and ripple the after part plus
+    // every later clip right by N. Then rebuild the pending list, re-Prepare, and
+    // land on the frozen frame. Mirrors 剪映's 定格: a separate still clip born
+    // from the playhead. Demo-grade: operates on the single clip under T (clips
+    // on OTHER tracks that straddle T are only shifted, not split).
+    private fun onFreeze() {
+        val e = editor ?: return
+        if (!prepared || playing) { toast("Prepare & pause first"); return }
+        val tMs = e.positionMs().coerceAtLeast(0L)
+        val tUs = tMs * 1000L
+        val nUs = parseMs(freezeDurInput, 2000L).coerceAtLeast(1L) * 1000L
+        val durUs = durationMs * 1000L
+
+        // Effective source-out of a clip (resolve a lone whole clip's "-1" from
+        // the reported timeline duration; correct for the common speed-1 case).
+        fun effOutUs(c: ClipSpec): Long =
+            if (c.sourceOutUs >= 0) c.sourceOutUs
+            else c.sourceInUs + (durUs * c.speed).toLong()
+        fun clipEndUs(c: ClipSpec): Long =
+            if (c.freezeDurationUs > 0) c.timelineStartUs + c.freezeDurationUs
+            else c.timelineStartUs + ((effOutUs(c) - c.sourceInUs) / c.speed).toLong()
+
+        // The clip list to operate on: the explicit pending list, or a synthesized
+        // whole-source clip when the user just Prepared a URL with no clips.
+        val base: List<ClipSpec> = if (pendingClips.isNotEmpty()) {
+            pendingClips.toList()
+        } else {
+            val src = resolveSource() ?: return
+            listOf(ClipSpec(src, "track-0", 0L, durUs, 0L, 1.0f, 1.0f,
+                            selectedEffect(), "[whole]"))
+        }
+
+        // Find the (non-freeze) clip the playhead sits inside.
+        val ti = base.indexOfFirst { c ->
+            c.freezeDurationUs <= 0 && tUs >= c.timelineStartUs && tUs < clipEndUs(c)
+        }
+        if (ti < 0) { toast("playhead is not on a clip — seek onto one first"); return }
+        val tgt   = base[ti]
+        val outUs = effOutUs(tgt)
+        val srcAtT = tgt.sourceInUs + ((tUs - tgt.timelineStartUs) * tgt.speed).toLong()
+        if (srcAtT !in (tgt.sourceInUs)..(outUs)) {
+            toast("playhead maps outside the clip trim"); return
+        }
+
+        // Split-aware transitions are out of scope for the demo: the index-based
+        // pending transitions would point at the wrong clips after a split.
+        if (pendingTransitions.isNotEmpty()) {
+            pendingTransitions.clear()
+            refreshTxnText()
+            toast("cleared transitions (clip indices changed by the split)")
+        }
+
+        val name = tgt.source.substringAfterLast('/')
+        val parts = mutableListOf<ClipSpec>()
+        // before [in, srcAtT) — only if there is real footage before T.
+        if (srcAtT - tgt.sourceInUs > 1000L) {
+            parts += tgt.copy(
+                sourceOutUs = srcAtT,
+                label = "[$name ${tgt.sourceInUs / 1000}-${srcAtT / 1000}ms @${tgt.timelineStartUs / 1000}ms trk=${tgt.trackId}]",
+                freezeDurationUs = 0L,
+            )
+        }
+        // freeze (holds srcAtT for N), on the same track, starting at T.
+        parts += tgt.copy(
+            sourceInUs = srcAtT,
+            sourceOutUs = -1L,
+            timelineStartUs = tUs,
+            freezeDurationUs = nUs,
+            label = "[$name FREEZE @${srcAtT / 1000}ms for ${nUs / 1000}ms @${tUs / 1000}ms trk=${tgt.trackId}]",
+        )
+        // after [srcAtT, out) — only if there is real footage after T. Rippled by N.
+        if (outUs - srcAtT > 1000L) {
+            parts += tgt.copy(
+                sourceInUs = srcAtT,
+                sourceOutUs = outUs,
+                timelineStartUs = tUs + nUs,
+                label = "[$name ${srcAtT / 1000}-${outUs / 1000}ms @${(tUs + nUs) / 1000}ms trk=${tgt.trackId}]",
+                freezeDurationUs = 0L,
+            )
+        }
+
+        // Rebuild: keep clips before the target as-is, drop the target, insert the
+        // parts, and ripple every OTHER clip starting at/after T right by N.
+        val rebuilt = mutableListOf<ClipSpec>()
+        for ((i, c) in base.withIndex()) {
+            if (i == ti) { rebuilt += parts; continue }
+            rebuilt += if (c.timelineStartUs >= tUs)
+                c.copy(timelineStartUs = c.timelineStartUs + nUs)
+            else c
+        }
+
+        // Recompute per-track running ends so a later "Add clip" ripples correctly.
+        trackEndUs.clear()
+        for (c in rebuilt) {
+            val end = clipEndUs(c)
+            trackEndUs[c.trackId] = maxOf(trackEndUs[c.trackId] ?: 0L, end)
+        }
+
+        // Commit the new list, then re-Prepare and land on the frozen frame.
+        releaseEditor()
+        pendingClips.clear()
+        pendingClips.addAll(rebuilt)
+        refreshClipsText()
+        onPrepare()
+        if (editor != null) {
+            editor?.seek(tMs, interactive = false)
+            statusText.text = "froze @ ${tMs}ms for ${nUs / 1000}ms · ${pendingClips.size} clips"
+        }
     }
 
     private fun releaseEditor() {

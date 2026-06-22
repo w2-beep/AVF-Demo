@@ -129,6 +129,10 @@ class NativeEditor {
         dstH: Float = 1.0f,
         speed: Double = 1.0,
         pitchFollow: Boolean = false,
+        // Freeze frame (定格, ADR-0032). > 0 makes this a Freeze clip: it holds
+        // the frame at [sourceInUs] for this many microseconds; [sourceOutUs] /
+        // [speed] are ignored. <= 0 (default) = an ordinary clip.
+        freezeDurationUs: Long = -1,
     ): Boolean {
         check(handle != 0L) { "editor already released" }
         return nativeAddClipFull(
@@ -136,6 +140,7 @@ class NativeEditor {
             sourceInUs, sourceOutUs, timelineStartUs,
             trackId, gain, opacity,
             dstX, dstY, dstW, dstH, speed, pitchFollow,
+            freezeDurationUs,
         )
     }
 
@@ -298,6 +303,7 @@ class NativeEditor {
         trackId: String, gain: Float, opacity: Float,
         dstX: Float, dstY: Float, dstW: Float, dstH: Float,
         speed: Double, pitchFollow: Boolean,
+        freezeDurationUs: Long,
     ): Boolean
     private external fun nativeAddEffectSpan(
         handle: Long, trackId: String, effect: EffectInstance,

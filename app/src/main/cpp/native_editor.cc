@@ -392,7 +392,8 @@ JNI_FN(jboolean, nativeAddClipFull)(JNIEnv* env, jobject, jlong handle,
                                     jfloat jgain, jfloat jopacity,
                                     jfloat jdstX, jfloat jdstY,
                                     jfloat jdstW, jfloat jdstH,
-                                    jdouble jspeed, jboolean jpitchFollow) {
+                                    jdouble jspeed, jboolean jpitchFollow,
+                                    jlong jfreezeDurationUs) {
     auto* h = holder_of(handle);
     if (!h || !juri) return JNI_FALSE;
 
@@ -423,6 +424,11 @@ JNI_FN(jboolean, nativeAddClipFull)(JNIEnv* env, jobject, jlong handle,
     clip.dst_rect.h     = jdstH;
     clip.speed          = jspeed;  // per-clip Speed (ADR-0017); clamped in prepare
     clip.pitch_follow   = (jpitchFollow == JNI_TRUE);  // 声音变调 (M1-03)
+    // Freeze frame (定格, ADR-0032): > 0 makes this a Freeze clip holding the
+    // frame at source_in for this duration; source_out / speed are ignored.
+    clip.freeze_duration = jfreezeDurationUs > 0
+                               ? avf::ClockTime::from_microseconds(jfreezeDurationUs)
+                               : avf::kClockTimeNone;
     effects_from_jarray(env, jeffects, clip.effects);
 
     auto r = h->editor->add_clip(std::move(clip));

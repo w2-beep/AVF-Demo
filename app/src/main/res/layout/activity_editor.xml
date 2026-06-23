@@ -437,16 +437,69 @@
             android:text="定格 Freeze" />
     </LinearLayout>
 
-    <!-- Reverse (倒放, ADR-0031): mark every pending clip reversed, materialize
-         the reversed renditions (async, into the app cache dir), then auto-Prepare
-         so the preview plays each clip's span backwards. Use before Prepare. -->
-    <Button
-        android:id="@+id/btn_reverse"
+    <!-- Reverse (倒放, ADR-0031): mark the chosen pending clip(s) reversed,
+         materialize the reversed renditions (async, into the app cache dir), then
+         auto-Prepare so the preview plays each reversed clip's span backwards.
+         Use before Prepare. The idx field selects a single 0-based clip; leave it
+         empty to reverse the WHOLE timeline (every clip). -->
+    <LinearLayout
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:layout_marginTop="4dp"
-        android:enabled="false"
-        android:text="倒放 Reverse (materialize + prepare)" />
+        android:orientation="horizontal">
+
+        <EditText
+            android:id="@+id/reverse_idx"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:inputType="number"
+            android:hint="clip idx (empty=all)" />
+
+        <Button
+            android:id="@+id/btn_reverse"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="2"
+            android:enabled="false"
+            android:text="倒放 Reverse" />
+    </LinearLayout>
+
+    <!-- Keyframe demo (关键帧, ADR-0033): manually place Opacity Keyframes on a
+         clip. kf_time = source-time (ms within the clip), kf_val = opacity 0..1.
+         Tap 打点 to add one Keyframe; tap repeatedly to build a multi-Keyframe
+         curve (≥2 animate). Long-press 打点 to clear. The same idx field as
+         Reverse selects a single clip; empty = all. Re-Prepare to see it. -->
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="4dp"
+        android:orientation="horizontal">
+
+        <EditText
+            android:id="@+id/kf_time"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:inputType="number"
+            android:hint="kf time ms" />
+
+        <EditText
+            android:id="@+id/kf_val"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:inputType="numberDecimal"
+            android:hint="opacity 0..1" />
+
+        <Button
+            android:id="@+id/btn_keyframe"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="2"
+            android:enabled="false"
+            android:text="打点 (long=clr)" />
+    </LinearLayout>
 
     <LinearLayout
         android:layout_width="match_parent"

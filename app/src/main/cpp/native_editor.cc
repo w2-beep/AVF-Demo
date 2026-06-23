@@ -51,6 +51,12 @@ struct Holder {
     std::mutex      win_mu;
     ANativeWindow*  preview_window  = nullptr;
 
+    // Keyframes staged for the NEXT addClip*, by channel (ADR-0033). The Kotlin
+    // side calls stageKeyframe() zero or more times, then addClip consumes and
+    // clears these into the clip's animated_properties.
+    struct StagedKey { int channel; int64_t source_time_us; float value; };
+    std::vector<StagedKey> staged_keys;
+
     Holder() : editor(std::make_unique<avf::Editor>()) {}
 
     Holder(const Holder&)            = delete;
@@ -64,6 +70,29 @@ struct Holder {
 };
 
 Holder* holder_of(jlong h) { return reinterpret_cast<Holder*>(h); }
+
+// Drain the Holder's staged Keyframes into a clip's animated_properties,
+// grouping by channel into one Property Curve each (ADR-0033). Channel ordinals
+// match avf::AnimChannel (0 = Opacity, 1 = Gain). Cleared after consumption so
+// the next clip starts fresh.
+void consume_staged_keyframes(Holder* h, avf::ClipDescriptor& clip) {
+    if (h->staged_keys.empty()) return;
+    std::vector<avf::Keyframe> by_channel[2];
+    for (const auto& k : h->staged_keys) {
+        if (k.channel < 0 || k.channel > 1) continue;
+        by_channel[k.channel].push_back(
+            avf::Keyframe{avf::ClockTime::from_microseconds(k.source_time_us),
+                          k.value, avf::Interp::Linear});
+    }
+    for (int ch = 0; ch <= 1; ++ch) {
+        if (by_channel[ch].empty()) continue;
+        avf::AnimatedProperty ap;
+        ap.channel = static_cast<avf::AnimChannel>(ch);
+        ap.curve   = avf::PropertyCurve(std::move(by_channel[ch]));
+        clip.animated_properties.push_back(std::move(ap));
+    }
+    h->staged_keys.clear();
+}
 
 // Cached jclass + FieldIDs for com/example/audio_video_framework_demo/EffectInstance.
 // Populated lazily on first use (no JNI_OnLoad to keep this translation unit
@@ -390,6 +419,19 @@ JNI_FN(jboolean, nativeAddClipEx)(JNIEnv* env, jobject, jlong handle,
 //     origin (issue 0024). {0,0,1,1} = full screen (default, identical to
 //     pre-0024). The clip's picture is stretched into the rect (no aspect
 //     preservation in MVP); ignored on the single-track preview path.
+// Stage one Keyframe for the NEXT addClip* (ADR-0033). `channel` is the
+// avf::AnimChannel ordinal (0 = Opacity, 1 = Gain); `sourceTimeUs` is the
+// Keyframe's source-time; `value` the property value there. Linear interp.
+JNI_FN(jboolean, nativeStageKeyframe)(JNIEnv*, jobject, jlong handle,
+                                      jint channel, jlong sourceTimeUs,
+                                      jfloat value) {
+    auto* h = holder_of(handle);
+    if (!h) return JNI_FALSE;
+    h->staged_keys.push_back({static_cast<int>(channel),
+                              static_cast<int64_t>(sourceTimeUs), value});
+    return JNI_TRUE;
+}
+
 JNI_FN(jboolean, nativeAddClipFull)(JNIEnv* env, jobject, jlong handle,
                                     jstring juri, jobjectArray jeffects,
                                     jlong sourceInUs, jlong sourceOutUs,
@@ -418,6 +460,7 @@ JNI_FN(jboolean, nativeAddClipFull)(JNIEnv* env, jobject, jlong handle,
     avf::ClipDescriptor clip;
     clip.track_id       = std::move(track_id);
     clip.source_uri     = std::move(uri);
+    consume_staged_keyframes(h, clip);
     clip.source_in      = avf::ClockTime::from_microseconds(sourceInUs < 0 ? 0 : sourceInUs);
     clip.source_out     = sourceOutUs < 0 ? avf::kClockTimeNone
                                           : avf::ClockTime::from_microseconds(sourceOutUs);

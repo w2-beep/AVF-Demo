@@ -52,8 +52,14 @@ class EditorActivity : AppCompatActivity(), SurfaceHolder.Callback {
     private lateinit var btnPrevFrame:   Button
     private lateinit var btnNextFrame:   Button
     private lateinit var freezeDurInput: EditText
+    private lateinit var reverseIdxInput: EditText
     private lateinit var btnFreeze:      Button
     private lateinit var btnReverse:     Button
+    private lateinit var btnKeyframe:    Button
+    private lateinit var kfTimeInput:    EditText
+    private lateinit var kfValInput:     EditText
+    // Sentinel for `selectedClipIndexOrNull()`: apply to ALL pending clips.
+    private val ALL_CLIPS = -1
     private lateinit var clipInInput:    EditText
     private lateinit var clipOutInput:   EditText
     private lateinit var clipGapInput:   EditText
@@ -121,6 +127,11 @@ class EditorActivity : AppCompatActivity(), SurfaceHolder.Callback {
         // Reverse (倒放, ADR-0031). true plays this clip's span backwards via a
         // reversed rendition; materializeReversals() must finish before prepare.
         val reversed: Boolean = false,
+        // Keyframe demo (关键帧, ADR-0033). User-placed Opacity Keyframes as
+        // (source-time µs, value) pairs; staged onto the clip's Opacity Property
+        // Curve at prepare. Empty = constant `opacity`. ≥2 entries animate (a
+        // single one is a constant); kept sorted by time when staged.
+        val opacityKeys: List<Pair<Long, Float>> = emptyList(),
     )
     private val pendingClips = mutableListOf<ClipSpec>()
 
@@ -253,8 +264,12 @@ class EditorActivity : AppCompatActivity(), SurfaceHolder.Callback {
         btnPrevFrame  = findViewById(R.id.btn_prev_frame)
         btnNextFrame  = findViewById(R.id.btn_next_frame)
         freezeDurInput = findViewById(R.id.freeze_dur)
+        reverseIdxInput = findViewById(R.id.reverse_idx)
         btnFreeze     = findViewById(R.id.btn_freeze)
         btnReverse    = findViewById(R.id.btn_reverse)
+        btnKeyframe   = findViewById(R.id.btn_keyframe)
+        kfTimeInput   = findViewById(R.id.kf_time)
+        kfValInput    = findViewById(R.id.kf_val)
         clipInInput      = findViewById(R.id.clip_in)
         clipOutInput     = findViewById(R.id.clip_out)
         clipGapInput     = findViewById(R.id.clip_gap)
@@ -362,6 +377,8 @@ class EditorActivity : AppCompatActivity(), SurfaceHolder.Callback {
         // materializes the reversed renditions (async) and auto-prepares when
         // done. Pre-prepare (it builds its own transient editor).
         btnReverse.setOnClickListener { onReverse() }
+        btnKeyframe.setOnClickListener { onKeyframe() }
+        btnKeyframe.setOnLongClickListener { onClearKeyframes(); true }
 
         // Drag the bar to seek. ADR-0013 / issue 0026: seek() is non-blocking
         // and convergent — every drag event issues one seek; the C++ side
@@ -439,6 +456,10 @@ class EditorActivity : AppCompatActivity(), SurfaceHolder.Callback {
         // Reverse sets up renditions BEFORE prepare from the pending clip list,
         // so it needs a not-yet-prepared editor and at least one pending clip.
         btnReverse.isEnabled   = editor == null && !exporting && !reversing &&
+            pendingClips.isNotEmpty()
+        // Keyframe toggle edits the pending clip list (consumed at Prepare), so
+        // like Reverse it needs a not-yet-prepared editor and pending clips.
+        btnKeyframe.isEnabled  = editor == null && !exporting && !reversing &&
             pendingClips.isNotEmpty()
         if (!prepared) scrubBar.progress = 0
     }
@@ -587,7 +608,12 @@ class EditorActivity : AppCompatActivity(), SurfaceHolder.Callback {
             "clips: (none — Prepare uses the URL above whole)"
         else
             "clips (${pendingClips.size}):\n" +
-                pendingClips.joinToString("\n") { " • ${it.label} fx=${it.effect}" }
+                pendingClips.mapIndexed { i, c ->
+                    val rev = if (c.reversed) " ↺rev" else ""
+                    val kf = if (c.opacityKeys.isEmpty()) "" else
+                        " ◆kf×${c.opacityKeys.size}"
+                    " [$i] ${c.label} fx=${c.effect}$rev$kf"
+                }.joinToString("\n")
     }
 
     // Append an Effect Track span (issues 0017 / 0018). The spinner-selected
@@ -694,6 +720,13 @@ class EditorActivity : AppCompatActivity(), SurfaceHolder.Callback {
             summary = "1 clip · effect=$effect · $source"
         } else {
             for (c in pendingClips) {
+                // Keyframe demo (ADR-0033): stage the user-placed Opacity
+                // Keyframes (source-time µs -> value) BEFORE adding the clip; the
+                // next addClip consumes them into its animated Property Curve. ≥2
+                // points produce visible animation; 1 is a constant.
+                for ((tUs, v) in c.opacityKeys) {
+                    e.stageKeyframe(NativeEditor.CHANNEL_OPACITY, tUs, v)
+                }
                 // Always go through the full descriptor overload — a default
                 // trackId="" + gain=1.0 collapses to the legacy single-track
                 // path inside the Mixer (issue 0014), and we want one code path
@@ -857,19 +890,31 @@ class EditorActivity : AppCompatActivity(), SurfaceHolder.Callback {
         }, 80L)
     }
 
-    // Reverse (倒放, ADR-0031). Mark every pending clip reversed, then kick off
-    // an async materialization of the reversed renditions on a transient editor.
-    // When onReverseDone(true) fires we release it and auto-Prepare, so the
-    // preview plays each clip's span backwards. Demo-grade: reverses the WHOLE
-    // pending timeline (every clip), not a single selection.
+    // Reverse (倒放, ADR-0031). Mark the selected pending clip(s) reversed, then
+    // kick off an async materialization of the reversed renditions on a transient
+    // editor. When onReverseDone(true) fires we release it and auto-Prepare, so
+    // the preview plays each reversed clip's span backwards. `reverse_idx` picks a
+    // single 0-based clip; empty reverses the WHOLE timeline (every clip). Reverse
+    // is a per-Clip property in the engine (ADR-0031), so a single-clip selection
+    // needs no special engine path — only that clip's source gets materialized.
     private fun onReverse() {
         if (editor != null) { toast("tap Stop first"); return }
         if (reversing) { toast("reversing… wait"); return }
         if (pendingClips.isEmpty()) { toast("add clips first"); return }
 
-        // Flip reversed=true on every pending clip (freeze clips ignore it).
+        val idxText = reverseIdxInput.text.toString().trim()
+        val selected = if (idxText.isEmpty()) null else idxText.toIntOrNull()
+        if (idxText.isNotEmpty() && (selected == null ||
+                selected !in pendingClips.indices)) {
+            toast("clip idx must be 0..${pendingClips.size - 1} (or empty for all)")
+            return
+        }
+
+        // Flip reversed on the selected clip (or all when none selected). Freeze
+        // clips ignore reversed; non-selected clips stay forward.
         for (i in pendingClips.indices) {
-            pendingClips[i] = pendingClips[i].copy(reversed = true)
+            pendingClips[i] = pendingClips[i].copy(
+                reversed = (selected == null || selected == i))
         }
         refreshClipsText()
 
@@ -897,6 +942,64 @@ class EditorActivity : AppCompatActivity(), SurfaceHolder.Callback {
         reversing = true
         updateControls()
         statusText.text = "reversing… 0%"
+    }
+
+    // Keyframe demo (关键帧, ADR-0033). Place ONE Opacity Keyframe at a time on the
+    // selected pending clip: `kf_time` (source-time ms within the clip) + `kf_val`
+    // (opacity 0..1). Tap repeatedly to build a multi-Keyframe curve; ≥2 points
+    // animate (fade / pulse), 1 is a constant. `reverse_idx` selects the clip
+    // (empty = all). Long-press the button to clear the selected clip's Keyframes.
+    // Re-Prepare to see it; Export reproduces it. Keyframes are source-time
+    // anchored, so they stick to content under trim/Speed/Reverse.
+    private fun onKeyframe() {
+        if (editor != null) { toast("tap Stop first"); return }
+        if (pendingClips.isEmpty()) { toast("add clips first"); return }
+
+        val selected = selectedClipIndexOrNull() ?: return  // null = invalid input
+        val tUs = parseMs(kfTimeInput, -1L) * 1000L
+        if (tUs < 0) { toast("kf time (ms) required"); return }
+        val v = kfValInput.text.toString().trim().toFloatOrNull()
+        if (v == null) { toast("kf value (0..1) required"); return }
+        val vc = v.coerceIn(0.0f, 1.0f)
+
+        var n = 0
+        for (i in pendingClips.indices) {
+            if (selected == ALL_CLIPS || selected == i) {
+                val keys = pendingClips[i].opacityKeys + (tUs to vc)
+                pendingClips[i] = pendingClips[i].copy(opacityKeys = keys)
+                n = keys.size
+            }
+        }
+        refreshClipsText()
+        updateControls()
+        toast("kf @${tUs / 1000}ms = $vc (clip now has $n)")
+    }
+
+    // Long-press the keyframe button: clear the selected clip's Keyframes.
+    private fun onClearKeyframes() {
+        if (editor != null) { toast("tap Stop first"); return }
+        if (pendingClips.isEmpty()) return
+        val selected = selectedClipIndexOrNull() ?: return
+        for (i in pendingClips.indices) {
+            if (selected == ALL_CLIPS || selected == i) {
+                pendingClips[i] = pendingClips[i].copy(opacityKeys = emptyList())
+            }
+        }
+        refreshClipsText()
+        toast("keyframes cleared")
+    }
+
+    // Resolve the `reverse_idx` field to a clip index, [ALL_CLIPS] for empty, or
+    // null (with a toast) when the input is a bad/out-of-range number.
+    private fun selectedClipIndexOrNull(): Int? {
+        val idxText = reverseIdxInput.text.toString().trim()
+        if (idxText.isEmpty()) return ALL_CLIPS
+        val sel = idxText.toIntOrNull()
+        if (sel == null || sel !in pendingClips.indices) {
+            toast("clip idx must be 0..${pendingClips.size - 1} (or empty for all)")
+            return null
+        }
+        return sel
     }
 
     // One-tap Freeze (定格, ADR-0032). At the paused playhead T, split the clip

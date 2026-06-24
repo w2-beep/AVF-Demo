@@ -476,11 +476,12 @@ JNI_FN(jboolean, nativeAddClipFull)(JNIEnv* env, jobject, jlong handle,
     clip.dst_rect.h     = jdstH;
     clip.speed          = jspeed;  // per-clip Speed (ADR-0017); clamped in prepare
     clip.pitch_follow   = (jpitchFollow == JNI_TRUE);  // 声音变调 (M1-03)
-    // Freeze frame (定格, ADR-0032): > 0 makes this a Freeze clip holding the
-    // frame at source_in for this duration; source_out / speed are ignored.
-    clip.freeze_duration = jfreezeDurationUs > 0
-                               ? avf::ClockTime::from_microseconds(jfreezeDurationUs)
-                               : avf::kClockTimeNone;
+    // Still clip stored duration (ADR-0032 Freeze): > 0 makes this a Freeze clip
+    // holding the frame at source_in for this duration; source_out / speed are
+    // ignored. (The generalized field also backs Text Clips, ADR-0036.)
+    clip.still_duration = jfreezeDurationUs > 0
+                              ? avf::ClockTime::from_microseconds(jfreezeDurationUs)
+                              : avf::kClockTimeNone;
     // Reverse (倒放, ADR-0031): play this clip's span backwards via a reversed
     // rendition (materialize_reversals must run before prepare).
     clip.reversed       = (jreversed == JNI_TRUE);

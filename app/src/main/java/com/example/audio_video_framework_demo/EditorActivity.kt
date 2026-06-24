@@ -54,6 +54,11 @@ class EditorActivity : AppCompatActivity(), SurfaceHolder.Callback {
     private lateinit var freezeDurInput: EditText
     private lateinit var reverseIdxInput: EditText
     private lateinit var btnFreeze:      Button
+    private lateinit var textInput:      EditText
+    private lateinit var btnText:        Button
+    // Text Clip overlay (ADR-0036): set by 加字幕; consumed by preparePreview to
+    // register the bundled font + add a Text Clip on a top track before prepare.
+    private var pendingTextOverlay: String? = null
     private lateinit var btnReverse:     Button
     private lateinit var btnKeyframe:    Button
     private lateinit var kfChannelSpinner: Spinner
@@ -268,6 +273,8 @@ class EditorActivity : AppCompatActivity(), SurfaceHolder.Callback {
         freezeDurInput = findViewById(R.id.freeze_dur)
         reverseIdxInput = findViewById(R.id.reverse_idx)
         btnFreeze     = findViewById(R.id.btn_freeze)
+        textInput     = findViewById(R.id.text_input)
+        btnText       = findViewById(R.id.btn_text)
         btnReverse    = findViewById(R.id.btn_reverse)
         btnKeyframe   = findViewById(R.id.btn_keyframe)
         kfChannelSpinner = findViewById(R.id.kf_channel)
@@ -379,6 +386,16 @@ class EditorActivity : AppCompatActivity(), SurfaceHolder.Callback {
         // One-tap Freeze (定格, ADR-0032): paused-only, like frame step.
         btnFreeze.setOnClickListener { onFreeze() }
 
+        // Text Clip overlay (花字/字幕, ADR-0036): stash the typed text and
+        // (re)prepare; preparePreview registers the bundled font + adds a Text
+        // Clip on a top track. Long-press clears the overlay.
+        btnText.setOnClickListener { onAddText() }
+        btnText.setOnLongClickListener {
+            pendingTextOverlay = null
+            statusText.text = "text overlay cleared"
+            true
+        }
+
         // Reverse (倒放, ADR-0031): marks every pending clip reversed, then
         // materializes the reversed renditions (async) and auto-prepares when
         // done. Pre-prepare (it builds its own transient editor).
@@ -454,6 +471,9 @@ class EditorActivity : AppCompatActivity(), SurfaceHolder.Callback {
         // Freeze splits the clip under the paused playhead, so it needs the same
         // prepared + paused state as frame stepping.
         btnFreeze.isEnabled    = prepared && !playing && !exporting
+        // Text overlay (ADR-0036) rebuilds + re-prepares the timeline, so allow it
+        // whenever a (re)prepare is allowed and we are not mid-export/reverse.
+        btnText.isEnabled      = !exporting && !reversing
         // Export needs a prepared editor (it reuses its clip list) but tears the
         // preview down, so it's disabled while playing and while a job runs.
         btnExport.isEnabled    = prepared && !playing && !exporting
@@ -785,6 +805,28 @@ class EditorActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 toast("addTransition failed: ${t.trackId} after #${t.afterIndex} " +
                       "${t.name} ${t.durMs}ms")
                 e.release(); return
+            }
+        }
+
+        // Text Clip overlay (花字/字幕, ADR-0036): register the bundled font and
+        // add a Text Clip spanning the timeline on a dedicated top track. Added
+        // after the media clips so its (undeclared) track id sorts on TOP. The
+        // box fills the canvas; the MSDF Text Pass renders the glyphs with
+        // transparency between them, so the video shows through.
+        pendingTextOverlay?.let { txt ->
+            if (registerDefaultFont(e)) {
+                val totalEndUs = trackEndUs.values.maxOrNull() ?: 0L
+                val durUs = if (totalEndUs > 0L) totalEndUs else 5_000_000L
+                if (!e.addTextClip(
+                        content = txt,
+                        timelineStartUs = 0L,
+                        durationUs = durUs,
+                        trackId = "zz-text-overlay",
+                        size = 0.12f,
+                        fillRgba = 0xFFFFFFFFL,
+                    )) {
+                    toast("addTextClip failed")
+                }
             }
         }
 
@@ -1136,6 +1178,30 @@ class EditorActivity : AppCompatActivity(), SurfaceHolder.Callback {
         if (editor != null) {
             editor?.seek(tMs, interactive = false)
             statusText.text = "froze @ ${tMs}ms for ${nUs / 1000}ms · ${pendingClips.size} clips"
+        }
+    }
+
+    // Text Clip overlay (花字/字幕, ADR-0036): stash the typed text and rebuild
+    // the timeline so onPrepare() registers the bundled font and adds a Text Clip
+    // on a dedicated top track (composited over the media tracks).
+    private fun onAddText() {
+        val txt = textInput.text.toString().trim()
+        if (txt.isEmpty()) { toast("type some text first"); return }
+        if (exporting || reversing) { toast("busy"); return }
+        pendingTextOverlay = txt
+        if (editor != null) releaseEditor()   // re-prepare with the overlay
+        onPrepare()
+    }
+
+    // Load the bundled default font (assets/fonts/Roboto-Regular.ttf) into the
+    // editor for Text Pass rasterization (ADR-0036). Returns false on I/O error.
+    private fun registerDefaultFont(e: NativeEditor): Boolean {
+        return try {
+            val bytes = assets.open("fonts/Roboto-Regular.ttf").use { it.readBytes() }
+            e.setDefaultFont(bytes)
+        } catch (ex: Exception) {
+            toast("font load failed: ${ex.message}")
+            false
         }
     }
 

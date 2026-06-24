@@ -437,6 +437,33 @@
             android:text="定格 Freeze" />
     </LinearLayout>
 
+    <!-- Text Clip (花字/字幕, ADR-0036): overlay rasterized text on a top track.
+         Type the text, tap 加字幕 to register the bundled font, add a Text Clip
+         spanning the timeline, and re-Prepare. Engine-side FreeType+HarfBuzz+MSDF
+         Text Pass. -->
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="horizontal"
+        android:paddingTop="4dp">
+
+        <EditText
+            android:id="@+id/text_input"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="2"
+            android:text="Hello AVF"
+            android:hint="text overlay" />
+
+        <Button
+            android:id="@+id/btn_text"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:enabled="false"
+            android:text="加字幕 Text" />
+    </LinearLayout>
+
     <!-- Reverse (倒放, ADR-0031): mark the chosen pending clip(s) reversed,
          materialize the reversed renditions (async, into the app cache dir), then
          auto-Prepare so the preview plays each reversed clip's span backwards.

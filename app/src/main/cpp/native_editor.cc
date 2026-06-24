@@ -495,6 +495,75 @@ JNI_FN(jboolean, nativeAddClipFull)(JNIEnv* env, jobject, jlong handle,
     return JNI_TRUE;
 }
 
+// Registers the default font (in-memory TTF/OTF) used to rasterize Text Clips
+// (ADR-0036). Pass the raw font bytes (e.g. read from an APK asset). Must be
+// called before prepare() if the timeline has Text Clips.
+JNI_FN(jboolean, nativeSetDefaultFont)(JNIEnv* env, jobject, jlong handle,
+                                       jbyteArray jbytes) {
+    auto* h = holder_of(handle);
+    if (!h || !jbytes) return JNI_FALSE;
+    const jsize n = env->GetArrayLength(jbytes);
+    if (n <= 0) return JNI_FALSE;
+    std::vector<unsigned char> bytes(static_cast<size_t>(n));
+    env->GetByteArrayRegion(jbytes, 0, n,
+                            reinterpret_cast<jbyte*>(bytes.data()));
+    auto r = h->editor->set_default_font(std::move(bytes));
+    if (!r) {
+        LOGE("set_default_font failed: %s", r.error().message().c_str());
+        return JNI_FALSE;
+    }
+    return JNI_TRUE;
+}
+
+// Adds a Text Clip (ADR-0036): a still clip whose picture is rasterized styled
+// text (a Text Pass), silent, occupying `durationUs` on a video track. No
+// source media. `content` is UTF-8; `sizeFrac` is the type size as a fraction of
+// the canvas HEIGHT; `fillRgba` is 0xRRGGBBAA (passed as a long to carry the top
+// bit). dst_{x,y,w,h} place the text box on the canvas ({0,0,1,1} = full).
+JNI_FN(jboolean, nativeAddTextClip)(JNIEnv* env, jobject, jlong handle,
+                                    jstring jcontent, jstring jtrackId,
+                                    jlong timelineStartUs, jlong durationUs,
+                                    jfloat jsize, jlong jfillRgba,
+                                    jfloat jdstX, jfloat jdstY,
+                                    jfloat jdstW, jfloat jdstH) {
+    auto* h = holder_of(handle);
+    if (!h || !jcontent) return JNI_FALSE;
+
+    const char* cc = env->GetStringUTFChars(jcontent, nullptr);
+    std::string content = cc ? cc : "";
+    env->ReleaseStringUTFChars(jcontent, cc);
+    if (content.empty()) return JNI_FALSE;
+
+    std::string track_id;
+    if (jtrackId) {
+        const char* tc = env->GetStringUTFChars(jtrackId, nullptr);
+        track_id = tc ? tc : "";
+        env->ReleaseStringUTFChars(jtrackId, tc);
+    }
+
+    avf::ClipDescriptor clip;
+    clip.track_id       = std::move(track_id);
+    clip.timeline_start = avf::ClockTime::from_microseconds(
+        timelineStartUs < 0 ? 0 : timelineStartUs);
+    clip.still_duration = durationUs > 0
+                              ? avf::ClockTime::from_microseconds(durationUs)
+                              : avf::kClockTimeNone;
+    clip.text.content   = std::move(content);
+    clip.text.size      = jsize > 0.0f ? jsize : 0.08f;
+    clip.text.fill_rgba = static_cast<std::uint32_t>(jfillRgba);
+    clip.dst_rect.x     = jdstX;
+    clip.dst_rect.y     = jdstY;
+    clip.dst_rect.w     = jdstW;
+    clip.dst_rect.h     = jdstH;
+
+    auto r = h->editor->add_clip(std::move(clip));
+    if (!r) {
+        LOGE("add_clip(text) failed: %s", r.error().message().c_str());
+        return JNI_FALSE;
+    }
+    return JNI_TRUE;
+}
+
 // Adds a time-ranged Effect Track span (issues 0017 / 0018 / 0019): while the
 // playhead is inside [startMs, endMs) `jeffect` re-processes either the whole
 // composite (Scope = global) or one specific track's picture pre-composite

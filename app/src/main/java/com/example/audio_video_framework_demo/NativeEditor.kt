@@ -164,6 +164,44 @@ class NativeEditor {
     }
 
     /**
+     * Register the default font used to rasterize Text Clips (ADR-0036). [bytes]
+     * is a TTF/OTF read into memory (e.g. from an APK asset). Call before
+     * [prepare] if the timeline has any Text Clip.
+     */
+    fun setDefaultFont(bytes: ByteArray): Boolean {
+        check(handle != 0L) { "editor already released" }
+        return nativeSetDefaultFont(handle, bytes)
+    }
+
+    /**
+     * Add a Text Clip (ADR-0036): a silent still clip whose picture is rasterized
+     * styled text (a Text Pass), occupying [durationUs] on the video track named
+     * [trackId]. No source media. [content] is UTF-8; [size] is the type size as
+     * a fraction of the canvas HEIGHT; [fillRgba] is 0xRRGGBBAA. The text box is
+     * placed by [dstX]/[dstY]/[dstW]/[dstH] ({0,0,1,1} = fill the canvas).
+     * Register a font via [setDefaultFont] first.
+     */
+    @Suppress("LongParameterList")
+    fun addTextClip(
+        content: String,
+        timelineStartUs: Long,
+        durationUs: Long,
+        trackId: String = "text-0",
+        size: Float = 0.08f,
+        fillRgba: Long = 0xFFFFFFFFL,
+        dstX: Float = 0.0f,
+        dstY: Float = 0.0f,
+        dstW: Float = 1.0f,
+        dstH: Float = 1.0f,
+    ): Boolean {
+        check(handle != 0L) { "editor already released" }
+        return nativeAddTextClip(
+            handle, content, trackId, timelineStartUs, durationUs,
+            size, fillRgba, dstX, dstY, dstW, dstH,
+        )
+    }
+
+    /**
      * Add a time-ranged Effect Track span (issues 0017 / 0018 / 0019). While
      * the playhead is inside `[startMs, endMs)` the [effect] re-processes
      * either the WHOLE composited frame (Scope = global) or ONE specific
@@ -357,6 +395,14 @@ class NativeEditor {
         dstX: Float, dstY: Float, dstW: Float, dstH: Float,
         speed: Double, pitchFollow: Boolean,
         freezeDurationUs: Long, reversed: Boolean,
+    ): Boolean
+    private external fun nativeSetDefaultFont(handle: Long, bytes: ByteArray): Boolean
+    @Suppress("LongParameterList")
+    private external fun nativeAddTextClip(
+        handle: Long, content: String, trackId: String,
+        timelineStartUs: Long, durationUs: Long,
+        size: Float, fillRgba: Long,
+        dstX: Float, dstY: Float, dstW: Float, dstH: Float,
     ): Boolean
     private external fun nativeAddEffectSpan(
         handle: Long, trackId: String, effect: EffectInstance,

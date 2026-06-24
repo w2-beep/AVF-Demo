@@ -327,9 +327,10 @@ class NativeEditor {
     /**
      * Stage one Keyframe (ADR-0033) for the NEXT [addClip]. Call zero or more
      * times before adding the clip; the staged Keyframes are consumed into that
-     * clip's animated Property Curve(s) and then cleared. [channel] is
-     * [CHANNEL_OPACITY] or [CHANNEL_GAIN]; [sourceTimeUs] is the Keyframe's
-     * source-time; [value] the property value there. Interpolation is linear.
+     * clip's animated Property Curve(s) and then cleared. [channel] is one of
+     * [CHANNEL_OPACITY] / [CHANNEL_GAIN] / [CHANNEL_SCALE] / [CHANNEL_TRANSLATE_X]
+     * / [CHANNEL_TRANSLATE_Y] / [CHANNEL_ROTATION]; [sourceTimeUs] is the
+     * Keyframe's source-time; [value] the property value there. Linear interp.
      */
     fun stageKeyframe(channel: Int, sourceTimeUs: Long, value: Float): Boolean {
         check(handle != 0L) { "editor already released" }
@@ -389,9 +390,13 @@ class NativeEditor {
     companion object {
         init { System.loadLibrary("audio_video_framework_demo") }
 
-        // Animatable channels (ADR-0033), matching avf::AnimChannel ordinals.
+        // Animatable channels (ADR-0033/0034), matching avf::AnimChannel ordinals.
         const val CHANNEL_OPACITY = 0
         const val CHANNEL_GAIN = 1
+        const val CHANNEL_SCALE = 2
+        const val CHANNEL_TRANSLATE_X = 3
+        const val CHANNEL_TRANSLATE_Y = 4
+        const val CHANNEL_ROTATION = 5
 
         /** Names suitable for [EffectInstance.name] (e.g. "grayscale", "invert"). */
         @JvmStatic

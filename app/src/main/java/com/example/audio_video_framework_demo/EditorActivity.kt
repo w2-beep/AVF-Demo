@@ -56,6 +56,7 @@ class EditorActivity : AppCompatActivity(), SurfaceHolder.Callback {
     private lateinit var btnFreeze:      Button
     private lateinit var btnReverse:     Button
     private lateinit var btnKeyframe:    Button
+    private lateinit var kfChannelSpinner: Spinner
     private lateinit var kfTimeInput:    EditText
     private lateinit var kfValInput:     EditText
     // Sentinel for `selectedClipIndexOrNull()`: apply to ALL pending clips.
@@ -127,11 +128,12 @@ class EditorActivity : AppCompatActivity(), SurfaceHolder.Callback {
         // Reverse (倒放, ADR-0031). true plays this clip's span backwards via a
         // reversed rendition; materializeReversals() must finish before prepare.
         val reversed: Boolean = false,
-        // Keyframe demo (关键帧, ADR-0033). User-placed Opacity Keyframes as
-        // (source-time µs, value) pairs; staged onto the clip's Opacity Property
-        // Curve at prepare. Empty = constant `opacity`. ≥2 entries animate (a
-        // single one is a constant); kept sorted by time when staged.
-        val opacityKeys: List<Pair<Long, Float>> = emptyList(),
+        // Keyframe demo (关键帧, ADR-0033/0034). User-placed Keyframes as
+        // (channel, source-time µs, value) triples; staged onto the clip's
+        // Property Curves at prepare. Channel is a NativeEditor.CHANNEL_* ordinal
+        // (Opacity / Scale / TranslateX / TranslateY / Rotation). Empty = static
+        // values. ≥2 entries ON ONE CHANNEL animate it; 1 is a constant.
+        val keyframes: List<Triple<Int, Long, Float>> = emptyList(),
     )
     private val pendingClips = mutableListOf<ClipSpec>()
 
@@ -268,6 +270,10 @@ class EditorActivity : AppCompatActivity(), SurfaceHolder.Callback {
         btnFreeze     = findViewById(R.id.btn_freeze)
         btnReverse    = findViewById(R.id.btn_reverse)
         btnKeyframe   = findViewById(R.id.btn_keyframe)
+        kfChannelSpinner = findViewById(R.id.kf_channel)
+        kfChannelSpinner.adapter = ArrayAdapter(this,
+            android.R.layout.simple_spinner_dropdown_item,
+            arrayOf("opacity", "scale", "tx", "ty", "rot"))
         kfTimeInput   = findViewById(R.id.kf_time)
         kfValInput    = findViewById(R.id.kf_val)
         clipInInput      = findViewById(R.id.clip_in)
@@ -610,8 +616,8 @@ class EditorActivity : AppCompatActivity(), SurfaceHolder.Callback {
             "clips (${pendingClips.size}):\n" +
                 pendingClips.mapIndexed { i, c ->
                     val rev = if (c.reversed) " ↺rev" else ""
-                    val kf = if (c.opacityKeys.isEmpty()) "" else
-                        " ◆kf×${c.opacityKeys.size}"
+                    val kf = if (c.keyframes.isEmpty()) "" else
+                        " ◆kf×${c.keyframes.size}"
                     " [$i] ${c.label} fx=${c.effect}$rev$kf"
                 }.joinToString("\n")
     }
@@ -720,12 +726,12 @@ class EditorActivity : AppCompatActivity(), SurfaceHolder.Callback {
             summary = "1 clip · effect=$effect · $source"
         } else {
             for (c in pendingClips) {
-                // Keyframe demo (ADR-0033): stage the user-placed Opacity
-                // Keyframes (source-time µs -> value) BEFORE adding the clip; the
-                // next addClip consumes them into its animated Property Curve. ≥2
-                // points produce visible animation; 1 is a constant.
-                for ((tUs, v) in c.opacityKeys) {
-                    e.stageKeyframe(NativeEditor.CHANNEL_OPACITY, tUs, v)
+                // Keyframe demo (ADR-0033/0034): stage the user-placed Keyframes
+                // (channel, source-time µs, value) BEFORE adding the clip; the next
+                // addClip consumes them into its animated Property Curves. ≥2 points
+                // on one channel animate it; 1 is a constant.
+                for ((ch, tUs, v) in c.keyframes) {
+                    e.stageKeyframe(ch, tUs, v)
                 }
                 // Always go through the full descriptor overload — a default
                 // trackId="" + gain=1.0 collapses to the legacy single-track
@@ -944,13 +950,15 @@ class EditorActivity : AppCompatActivity(), SurfaceHolder.Callback {
         statusText.text = "reversing… 0%"
     }
 
-    // Keyframe demo (关键帧, ADR-0033). Place ONE Opacity Keyframe at a time on the
-    // selected pending clip: `kf_time` (source-time ms within the clip) + `kf_val`
-    // (opacity 0..1). Tap repeatedly to build a multi-Keyframe curve; ≥2 points
-    // animate (fade / pulse), 1 is a constant. `reverse_idx` selects the clip
-    // (empty = all). Long-press the button to clear the selected clip's Keyframes.
-    // Re-Prepare to see it; Export reproduces it. Keyframes are source-time
-    // anchored, so they stick to content under trim/Speed/Reverse.
+    // Keyframe demo (关键帧, ADR-0033/0034). Place ONE Keyframe at a time on the
+    // selected pending clip: the `kf_channel` spinner picks the property (Opacity
+    // / Scale / TranslateX / TranslateY / Rotation), `kf_time` is its source-time
+    // (ms within the clip) and `kf_val` the value there (opacity 0..1; scale a
+    // multiplier e.g. 1.5; translate canvas-fraction e.g. 0.3; rotation degrees
+    // e.g. 90). Tap repeatedly to build a multi-Keyframe curve per channel; ≥2
+    // points on one channel animate it. `reverse_idx` selects the clip (empty =
+    // all). Long-press to clear. Keyframes are source-time anchored, so they
+    // stick to content under trim/Speed/Reverse.
     private fun onKeyframe() {
         if (editor != null) { toast("tap Stop first"); return }
         if (pendingClips.isEmpty()) { toast("add clips first"); return }
@@ -959,34 +967,51 @@ class EditorActivity : AppCompatActivity(), SurfaceHolder.Callback {
         val tUs = parseMs(kfTimeInput, -1L) * 1000L
         if (tUs < 0) { toast("kf time (ms) required"); return }
         val v = kfValInput.text.toString().trim().toFloatOrNull()
-        if (v == null) { toast("kf value (0..1) required"); return }
-        val vc = v.coerceIn(0.0f, 1.0f)
+        if (v == null) { toast("kf value required"); return }
+        val ch = keyframeChannel()
 
         var n = 0
         for (i in pendingClips.indices) {
             if (selected == ALL_CLIPS || selected == i) {
-                val keys = pendingClips[i].opacityKeys + (tUs to vc)
-                pendingClips[i] = pendingClips[i].copy(opacityKeys = keys)
-                n = keys.size
+                val keys = pendingClips[i].keyframes + Triple(ch, tUs, v)
+                pendingClips[i] = pendingClips[i].copy(keyframes = keys)
+                n = keys.count { it.first == ch }
             }
         }
         refreshClipsText()
         updateControls()
-        toast("kf @${tUs / 1000}ms = $vc (clip now has $n)")
+        toast("${kfChannelName(ch)} kf @${tUs / 1000}ms = $v (×$n)")
     }
 
-    // Long-press the keyframe button: clear the selected clip's Keyframes.
+    // Long-press the keyframe button: clear ALL of the selected clip's Keyframes.
     private fun onClearKeyframes() {
         if (editor != null) { toast("tap Stop first"); return }
         if (pendingClips.isEmpty()) return
         val selected = selectedClipIndexOrNull() ?: return
         for (i in pendingClips.indices) {
             if (selected == ALL_CLIPS || selected == i) {
-                pendingClips[i] = pendingClips[i].copy(opacityKeys = emptyList())
+                pendingClips[i] = pendingClips[i].copy(keyframes = emptyList())
             }
         }
         refreshClipsText()
         toast("keyframes cleared")
+    }
+
+    // The CHANNEL_* ordinal currently chosen in the kf_channel spinner.
+    private fun keyframeChannel(): Int = when (kfChannelSpinner.selectedItemPosition) {
+        1 -> NativeEditor.CHANNEL_SCALE
+        2 -> NativeEditor.CHANNEL_TRANSLATE_X
+        3 -> NativeEditor.CHANNEL_TRANSLATE_Y
+        4 -> NativeEditor.CHANNEL_ROTATION
+        else -> NativeEditor.CHANNEL_OPACITY
+    }
+
+    private fun kfChannelName(ch: Int): String = when (ch) {
+        NativeEditor.CHANNEL_SCALE -> "scale"
+        NativeEditor.CHANNEL_TRANSLATE_X -> "tx"
+        NativeEditor.CHANNEL_TRANSLATE_Y -> "ty"
+        NativeEditor.CHANNEL_ROTATION -> "rot"
+        else -> "opacity"
     }
 
     // Resolve the `reverse_idx` field to a clip index, [ALL_CLIPS] for empty, or

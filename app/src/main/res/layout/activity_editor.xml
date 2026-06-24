@@ -465,16 +465,24 @@
             android:text="倒放 Reverse" />
     </LinearLayout>
 
-    <!-- Keyframe demo (关键帧, ADR-0033): manually place Opacity Keyframes on a
-         clip. kf_time = source-time (ms within the clip), kf_val = opacity 0..1.
-         Tap 打点 to add one Keyframe; tap repeatedly to build a multi-Keyframe
-         curve (≥2 animate). Long-press 打点 to clear. The same idx field as
-         Reverse selects a single clip; empty = all. Re-Prepare to see it. -->
+    <!-- Keyframe demo (关键帧, ADR-0033/0034): manually place Keyframes on a clip.
+         kf_channel picks the property (opacity / scale / tx / ty / rot), kf_time =
+         source-time (ms within the clip), kf_val = value (opacity 0..1; scale e.g.
+         1.5; tx/ty canvas-fraction e.g. 0.3; rot degrees e.g. 90). Tap 打点 to add
+         one Keyframe; repeat to build a multi-Keyframe curve per channel (≥2
+         animate). Long-press 打点 to clear ALL. The same idx field as Reverse
+         selects a single clip; empty = all. Re-Prepare to see it. -->
     <LinearLayout
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:layout_marginTop="4dp"
         android:orientation="horizontal">
+
+        <Spinner
+            android:id="@+id/kf_channel"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1.2" />
 
         <EditText
             android:id="@+id/kf_time"
@@ -489,16 +497,16 @@
             android:layout_width="0dp"
             android:layout_height="wrap_content"
             android:layout_weight="1"
-            android:inputType="numberDecimal"
-            android:hint="opacity 0..1" />
+            android:inputType="numberSigned|numberDecimal"
+            android:hint="value" />
 
         <Button
             android:id="@+id/btn_keyframe"
             android:layout_width="0dp"
             android:layout_height="wrap_content"
-            android:layout_weight="2"
+            android:layout_weight="1.4"
             android:enabled="false"
-            android:text="打点 (long=clr)" />
+            android:text="打点(long=clr)" />
     </LinearLayout>
 
     <LinearLayout

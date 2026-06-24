@@ -72,19 +72,21 @@ struct Holder {
 Holder* holder_of(jlong h) { return reinterpret_cast<Holder*>(h); }
 
 // Drain the Holder's staged Keyframes into a clip's animated_properties,
-// grouping by channel into one Property Curve each (ADR-0033). Channel ordinals
-// match avf::AnimChannel (0 = Opacity, 1 = Gain). Cleared after consumption so
+// grouping by channel into one Property Curve each (ADR-0033/0034). Channel
+// ordinals match avf::AnimChannel (0 = Opacity, 1 = Gain, 2 = Scale,
+// 3 = TranslateX, 4 = TranslateY, 5 = Rotation). Cleared after consumption so
 // the next clip starts fresh.
 void consume_staged_keyframes(Holder* h, avf::ClipDescriptor& clip) {
     if (h->staged_keys.empty()) return;
-    std::vector<avf::Keyframe> by_channel[2];
+    constexpr int kChannels = 6;
+    std::vector<avf::Keyframe> by_channel[kChannels];
     for (const auto& k : h->staged_keys) {
-        if (k.channel < 0 || k.channel > 1) continue;
+        if (k.channel < 0 || k.channel >= kChannels) continue;
         by_channel[k.channel].push_back(
             avf::Keyframe{avf::ClockTime::from_microseconds(k.source_time_us),
                           k.value, avf::Interp::Linear});
     }
-    for (int ch = 0; ch <= 1; ++ch) {
+    for (int ch = 0; ch < kChannels; ++ch) {
         if (by_channel[ch].empty()) continue;
         avf::AnimatedProperty ap;
         ap.channel = static_cast<avf::AnimChannel>(ch);

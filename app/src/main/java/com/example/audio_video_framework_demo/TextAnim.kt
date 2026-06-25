@@ -23,12 +23,15 @@ data class TextAnim(
     val rotationKeys: List<Pair<Long, Float>> = emptyList(),
     val staggerStepUs: Long = 0L,
 ) {
-    /** True when every channel is empty AND stagger is zero — collapses to the
-     *  static cache fast path inside the Text Pass. */
+    /** True when every channel is empty — the whole anim is a visual no-op, so
+     *  the Text Pass takes the ADR-0036 §8 static cache fast path. Mirrors core
+     *  avf::TextAnim::empty(): staggerStepUs is deliberately excluded, because
+     *  with all curves empty every glyph evaluates to identity regardless of its
+     *  phase-shifted local time — a stagger-only anim still animates nothing. */
     fun isEmpty(): Boolean =
         opacityKeys.isEmpty() && scaleKeys.isEmpty() &&
             translateXKeys.isEmpty() && translateYKeys.isEmpty() &&
-            rotationKeys.isEmpty() && staggerStepUs == 0L
+            rotationKeys.isEmpty()
 
     /** A few 剪映 entrance presets, each parameterised so the Spinner UI can
      *  tweak feel without rewriting curves. Times are milliseconds; the helpers

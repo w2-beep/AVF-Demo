@@ -56,9 +56,25 @@ class EditorActivity : AppCompatActivity(), SurfaceHolder.Callback {
     private lateinit var btnFreeze:      Button
     private lateinit var textInput:      EditText
     private lateinit var btnText:        Button
+    private lateinit var textAnimSpinner: Spinner
+    private lateinit var textPerGlyphSpinner: Spinner
+    private lateinit var textStyleSpinner: Spinner
+    private lateinit var textAlignSpinner: Spinner
+    private lateinit var lineSpacingBar:  SeekBar
     // Text Clip overlay (ADR-0036): set by 加字幕; consumed by preparePreview to
     // register the bundled font + add a Text Clip on a top track before prepare.
     private var pendingTextOverlay: String? = null
+    // Text Clip entrance-animation preset index (TEXT_ANIMS), captured by 加字幕
+    // and staged as timeline-relative Keyframes onto the Text Clip (ADR-0033/0036).
+    private var pendingTextAnim: Int = 0
+    // Text Clip per-glyph (逐字) animation preset index (PER_GLYPH_ANIMS, issue
+    // 0038). Disjoint from pendingTextAnim — staged via stageTextAnim into the
+    // clip's TextAnim curves; the Text Pass phase-shifts each glyph's local time.
+    private var pendingTextPerGlyph: Int = 0
+    // Text Clip styling (描边/阴影/背景/对齐/行距, ADR-0036/0037), captured by 加字幕
+    // and applied to the Text Clip's TextSpec; null = plain fill.
+    private var pendingTextStyle: TextStyle? = null
+    private var pendingTextFill: Long = 0xFFFFFFFFL
     private lateinit var btnReverse:     Button
     private lateinit var btnKeyframe:    Button
     private lateinit var kfChannelSpinner: Spinner
@@ -275,6 +291,23 @@ class EditorActivity : AppCompatActivity(), SurfaceHolder.Callback {
         btnFreeze     = findViewById(R.id.btn_freeze)
         textInput     = findViewById(R.id.text_input)
         btnText       = findViewById(R.id.btn_text)
+        textAnimSpinner = findViewById(R.id.text_anim)
+        textAnimSpinner.adapter = ArrayAdapter(this,
+            android.R.layout.simple_spinner_dropdown_item,
+            TEXT_ANIMS.map { it.first })
+        textPerGlyphSpinner = findViewById(R.id.text_per_glyph)
+        textPerGlyphSpinner.adapter = ArrayAdapter(this,
+            android.R.layout.simple_spinner_dropdown_item,
+            PER_GLYPH_ANIMS.map { it.first })
+        textStyleSpinner = findViewById(R.id.text_style)
+        textStyleSpinner.adapter = ArrayAdapter(this,
+            android.R.layout.simple_spinner_dropdown_item,
+            TEXT_STYLES.map { it.name })
+        textAlignSpinner = findViewById(R.id.text_align)
+        textAlignSpinner.adapter = ArrayAdapter(this,
+            android.R.layout.simple_spinner_dropdown_item,
+            arrayOf("左 L", "中 C", "右 R"))
+        lineSpacingBar = findViewById(R.id.text_line_spacing)
         btnReverse    = findViewById(R.id.btn_reverse)
         btnKeyframe   = findViewById(R.id.btn_keyframe)
         kfChannelSpinner = findViewById(R.id.kf_channel)
@@ -817,13 +850,24 @@ class EditorActivity : AppCompatActivity(), SurfaceHolder.Callback {
             if (registerDefaultFont(e)) {
                 val totalEndUs = trackEndUs.values.maxOrNull() ?: 0L
                 val durUs = if (totalEndUs > 0L) totalEndUs else 5_000_000L
+                // Stage the entrance-animation Keyframes (timeline-relative for a
+                // still Text Clip) BEFORE addTextClip; the next add consumes them
+                // into the clip's Property Curves (ADR-0033/0036).
+                for ((ch, tMs, v) in textAnimKeyframes(pendingTextAnim)) {
+                    e.stageKeyframe(ch, tMs * 1000L, v)
+                }
+                // 逐字 per-glyph TextAnim (issue 0038) — staged into the clip's
+                // text_anim, disjoint from the whole-block staging above. Empty
+                // preset is a no-op and falls back to the static cache fast path.
+                e.stageTextAnim(perGlyphPreset(pendingTextPerGlyph))
                 if (!e.addTextClip(
                         content = txt,
                         timelineStartUs = 0L,
                         durationUs = durUs,
                         trackId = "zz-text-overlay",
                         size = 0.12f,
-                        fillRgba = 0xFFFFFFFFL,
+                        fillRgba = pendingTextFill,
+                        style = pendingTextStyle,
                     )) {
                     toast("addTextClip failed")
                 }
@@ -1189,9 +1233,129 @@ class EditorActivity : AppCompatActivity(), SurfaceHolder.Callback {
         if (txt.isEmpty()) { toast("type some text first"); return }
         if (exporting || reversing) { toast("busy"); return }
         pendingTextOverlay = txt
+        pendingTextAnim = textAnimSpinner.selectedItemPosition.coerceIn(0, TEXT_ANIMS.size - 1)
+        pendingTextPerGlyph = textPerGlyphSpinner.selectedItemPosition
+            .coerceIn(0, PER_GLYPH_ANIMS.size - 1)
+        // Compose the style: the chosen preset's outline/shadow/background, plus
+        // the alignment and line-spacing controls (ADR-0036/0037).
+        val presetIdx = textStyleSpinner.selectedItemPosition.coerceIn(0, TEXT_STYLES.size - 1)
+        val align = textAlignSpinner.selectedItemPosition.coerceIn(0, 2)
+        val lineSpacing = 1.0f + lineSpacingBar.progress / 20.0f  // 1.0..2.0
+        val preset = TEXT_STYLES[presetIdx]
+        pendingTextFill = preset.fillRgba
+        val base = preset.style
+        pendingTextStyle =
+            if (base == null && align == 0 && lineSpacing == 1.0f) {
+                null  // plain fill, default layout
+            } else {
+                (base ?: TextStyle()).copy(align = align, lineSpacing = lineSpacing)
+            }
         if (editor != null) releaseEditor()   // re-prepare with the overlay
         onPrepare()
     }
+
+    // Text Clip style presets (描边/阴影/背景, ADR-0036/0037). Each is a display name
+    // + a fill colour (0xRRGGBBAA) + a TextStyle (or null for plain fill).
+    // Alignment and line spacing come from their own controls and are merged on
+    // top in onAddText(); the fill colour is passed to addTextClip's fillRgba.
+    private data class StylePreset(
+        val name: String,
+        val fillRgba: Long = 0xFFFFFFFFL,
+        val style: TextStyle? = null,
+    )
+
+    private val TEXT_STYLES: List<StylePreset> = listOf(
+        StylePreset("无 None"),
+        StylePreset(
+            "白字黑边 Outline",
+            style = TextStyle(outlineWidth = 0.10f, outlineRgba = 0x000000FFL),
+        ),
+        StylePreset(
+            "描边+阴影 Outline+Shadow",
+            style = TextStyle(
+                outlineWidth = 0.08f,
+                outlineRgba = 0x000000FFL,
+                shadowEnabled = true,
+                shadowDx = 0.05f,
+                shadowDy = 0.05f,
+                shadowSoftness = 0.03f,
+                shadowRgba = 0x000000B0L,
+            ),
+        ),
+        StylePreset(
+            "卡片背景 Card",
+            style = TextStyle(
+                backgroundEnabled = true,
+                backgroundRgba = 0xE53935E0L,
+                backgroundRadius = 0.25f,
+                backgroundPadding = 0.20f,
+            ),
+        ),
+        StylePreset(
+            "黄字黑边阴影 Caption",
+            fillRgba = 0xFFEB3BFFL,  // 剪映-style yellow
+            style = TextStyle(
+                outlineWidth = 0.09f,
+                outlineRgba = 0x000000FFL,
+                shadowEnabled = true,
+                shadowDx = 0.04f,
+                shadowDy = 0.06f,
+                shadowSoftness = 0.04f,
+                shadowRgba = 0x000000A0L,
+            ),
+        ),
+    )
+
+    // Text Clip entrance-animation presets (文字关键帧动画, ADR-0033/0036). Each is a
+    // display name + a list of (channel, timeline-relative ms, value) Keyframes
+    // staged onto the Text Clip. ≥2 points on a channel animate it; since a Text
+    // Clip is a still, the engine evaluates these curves in clip-relative
+    // timeline-time, so the entrance plays as the playhead enters the span.
+    private val TEXT_ANIMS: List<Pair<String, List<Triple<Int, Long, Float>>>> = listOf(
+        "无 None" to emptyList(),
+        "淡入 Fade" to listOf(
+            Triple(NativeEditor.CHANNEL_OPACITY, 0L, 0f),
+            Triple(NativeEditor.CHANNEL_OPACITY, 400L, 1f),
+        ),
+        "放大弹入 Pop" to listOf(
+            Triple(NativeEditor.CHANNEL_OPACITY, 0L, 0f),
+            Triple(NativeEditor.CHANNEL_OPACITY, 200L, 1f),
+            Triple(NativeEditor.CHANNEL_SCALE, 0L, 0.4f),
+            Triple(NativeEditor.CHANNEL_SCALE, 280L, 1.12f),
+            Triple(NativeEditor.CHANNEL_SCALE, 440L, 1.0f),
+        ),
+        "飞入 Fly" to listOf(
+            Triple(NativeEditor.CHANNEL_OPACITY, 0L, 0f),
+            Triple(NativeEditor.CHANNEL_OPACITY, 260L, 1f),
+            Triple(NativeEditor.CHANNEL_TRANSLATE_X, 0L, -0.4f),
+            Triple(NativeEditor.CHANNEL_TRANSLATE_X, 420L, 0f),
+        ),
+        "旋转入场 Spin" to listOf(
+            Triple(NativeEditor.CHANNEL_OPACITY, 0L, 0f),
+            Triple(NativeEditor.CHANNEL_OPACITY, 260L, 1f),
+            Triple(NativeEditor.CHANNEL_SCALE, 0L, 0.3f),
+            Triple(NativeEditor.CHANNEL_SCALE, 500L, 1.0f),
+            Triple(NativeEditor.CHANNEL_ROTATION, 0L, -180f),
+            Triple(NativeEditor.CHANNEL_ROTATION, 500L, 0f),
+        ),
+    )
+
+    private fun textAnimKeyframes(preset: Int): List<Triple<Int, Long, Float>> =
+        TEXT_ANIMS.getOrElse(preset) { TEXT_ANIMS[0] }.second
+
+    // Text Clip 逐字 per-glyph presets (issue 0038). Each is a display name + a
+    // TextAnim (whose curves the Text Pass evaluates in clip-relative time,
+    // phase-shifted by stagger_step per glyph in reading order). Empty TextAnim
+    // ("无 None") collapses to ADR-0036 §8 static cache fast path.
+    private val PER_GLYPH_ANIMS: List<Pair<String, TextAnim>> = listOf(
+        "无 None"            to TextAnim(),
+        "打字机 Typewriter"   to TextAnim.Presets.typewriter(staggerMs = 80),
+        "弹入 PopIn"         to TextAnim.Presets.popIn(staggerMs = 60, durMs = 280),
+        "上落 DropDown"      to TextAnim.Presets.dropDown(staggerMs = 70, durMs = 320),
+    )
+
+    private fun perGlyphPreset(idx: Int): TextAnim =
+        PER_GLYPH_ANIMS.getOrElse(idx) { PER_GLYPH_ANIMS[0] }.second
 
     // Load the bundled default font (assets/fonts/Roboto-Regular.ttf) into the
     // editor for Text Pass rasterization (ADR-0036). Returns false on I/O error.

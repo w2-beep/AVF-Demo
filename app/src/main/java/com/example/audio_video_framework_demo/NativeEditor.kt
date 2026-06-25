@@ -193,11 +193,12 @@ class NativeEditor {
         dstY: Float = 0.0f,
         dstW: Float = 1.0f,
         dstH: Float = 1.0f,
+        style: TextStyle? = null,
     ): Boolean {
         check(handle != 0L) { "editor already released" }
         return nativeAddTextClip(
             handle, content, trackId, timelineStartUs, durationUs,
-            size, fillRgba, dstX, dstY, dstW, dstH,
+            size, fillRgba, dstX, dstY, dstW, dstH, style,
         )
     }
 
@@ -375,6 +376,29 @@ class NativeEditor {
         return nativeStageKeyframe(handle, channel, sourceTimeUs, value)
     }
 
+    /**
+     * Stage a [TextAnim] for the NEXT [addTextClip] (issue 0038). Pushes each
+     * channel's keyframes plus the stagger_step into the disjoint TextAnim
+     * staging on the native Holder; [addTextClip] consumes and clears it.
+     * Empty [anim] is a no-op (caller can skip; the Text Pass then walks its
+     * ADR-0036 §8 cache fast path).
+     */
+    fun stageTextAnim(anim: TextAnim) {
+        check(handle != 0L) { "editor already released" }
+        if (anim.isEmpty()) return
+        fun push(ch: Int, keys: List<Pair<Long, Float>>) {
+            for ((t, v) in keys) nativeStageTextAnimKeyframe(handle, ch, t, v)
+        }
+        push(TextAnim.CHANNEL_OPACITY,     anim.opacityKeys)
+        push(TextAnim.CHANNEL_SCALE,       anim.scaleKeys)
+        push(TextAnim.CHANNEL_TRANSLATE_X, anim.translateXKeys)
+        push(TextAnim.CHANNEL_TRANSLATE_Y, anim.translateYKeys)
+        push(TextAnim.CHANNEL_ROTATION,    anim.rotationKeys)
+        if (anim.staggerStepUs != 0L) {
+            nativeStageTextAnimStaggerStep(handle, anim.staggerStepUs)
+        }
+    }
+
     // --- JNI ---------------------------------------------------------------
     private external fun nativeCreate(): Long
     private external fun nativeDestroy(handle: Long)
@@ -403,6 +427,7 @@ class NativeEditor {
         timelineStartUs: Long, durationUs: Long,
         size: Float, fillRgba: Long,
         dstX: Float, dstY: Float, dstW: Float, dstH: Float,
+        style: TextStyle?,
     ): Boolean
     private external fun nativeAddEffectSpan(
         handle: Long, trackId: String, effect: EffectInstance,
@@ -431,6 +456,12 @@ class NativeEditor {
     private external fun nativeMaterializeReversals(handle: Long): Boolean
     private external fun nativeStageKeyframe(
         handle: Long, channel: Int, sourceTimeUs: Long, value: Float,
+    ): Boolean
+    private external fun nativeStageTextAnimKeyframe(
+        handle: Long, channel: Int, sourceTimeUs: Long, value: Float,
+    ): Boolean
+    private external fun nativeStageTextAnimStaggerStep(
+        handle: Long, stepUs: Long,
     ): Boolean
 
     companion object {

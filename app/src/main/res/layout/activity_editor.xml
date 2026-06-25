@@ -452,8 +452,9 @@
             android:layout_width="0dp"
             android:layout_height="wrap_content"
             android:layout_weight="2"
+            android:inputType="textMultiLine"
             android:text="Hello AVF"
-            android:hint="text overlay" />
+            android:hint="text overlay (\n for new line)" />
 
         <Button
             android:id="@+id/btn_text"
@@ -462,6 +463,106 @@
             android:layout_weight="1"
             android:enabled="false"
             android:text="加字幕 Text" />
+    </LinearLayout>
+
+    <!-- Text Clip entrance animation (文字关键帧动画, ADR-0033/0036): pick a preset
+         and 加字幕 stages timeline-relative Keyframes onto the Text Clip. Because a
+         Text Clip is a still, the engine evaluates its curves in clip-relative
+         timeline-time, so the chosen entrance plays as the playhead enters. -->
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="horizontal"
+        android:gravity="center_vertical"
+        android:paddingTop="2dp">
+
+        <TextView
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:paddingEnd="6dp"
+            android:text="文字动画" />
+
+        <Spinner
+            android:id="@+id/text_anim"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1" />
+    </LinearLayout>
+
+    <!-- Text Clip per-glyph entrance animation (issue 0038): 剪映-style 逐字入场.
+         Disjoint from the whole-block "文字动画" spinner above — that one stages
+         Property Curves on the clip; this one stages TextAnim per-glyph curves
+         that the Text Pass evaluates with a stagger phase between glyphs. -->
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="horizontal"
+        android:gravity="center_vertical"
+        android:paddingTop="2dp">
+
+        <TextView
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:paddingEnd="6dp"
+            android:text="逐字" />
+
+        <Spinner
+            android:id="@+id/text_per_glyph"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1" />
+    </LinearLayout>
+
+    <!-- Text Clip styling (描边/阴影/背景/对齐/行距, ADR-0036/0037): a style preset
+         plus alignment and line-spacing controls; 加字幕 applies them to the Text
+         Clip's TextSpec. The MSDF Text Pass renders outline/shadow as distance
+         bands from the same atlas and the background as a rounded rect. -->
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="horizontal"
+        android:gravity="center_vertical"
+        android:paddingTop="2dp">
+
+        <TextView
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:paddingEnd="6dp"
+            android:text="文字样式" />
+
+        <Spinner
+            android:id="@+id/text_style"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="2" />
+
+        <Spinner
+            android:id="@+id/text_align"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1" />
+    </LinearLayout>
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="horizontal"
+        android:gravity="center_vertical"
+        android:paddingTop="2dp">
+
+        <TextView
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:paddingEnd="6dp"
+            android:text="行距 Line" />
+
+        <SeekBar
+            android:id="@+id/text_line_spacing"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:max="20"
+            android:progress="0" />
     </LinearLayout>
 
     <!-- Reverse (倒放, ADR-0031): mark the chosen pending clip(s) reversed,

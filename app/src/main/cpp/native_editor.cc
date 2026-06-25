@@ -57,6 +57,14 @@ struct Holder {
     struct StagedKey { int channel; int64_t source_time_us; float value; };
     std::vector<StagedKey> staged_keys;
 
+    // Per-glyph TextAnim curves staged for the NEXT addTextClip (issue 0038).
+    // Disjoint from `staged_keys` so the whole-block animated_properties stay
+    // unchanged: TextAnim has its own 5 channels (opacity/scale/tx/ty/rotation)
+    // plus a single stagger_step phase-shift between glyphs.
+    struct StagedTextAnimKey { int channel; int64_t source_time_us; float value; };
+    std::vector<StagedTextAnimKey> staged_text_anim_keys;
+    int64_t                        staged_text_anim_stagger_us = 0;
+
     Holder() : editor(std::make_unique<avf::Editor>()) {}
 
     Holder(const Holder&)            = delete;
@@ -94,6 +102,40 @@ void consume_staged_keyframes(Holder* h, avf::ClipDescriptor& clip) {
         clip.animated_properties.push_back(std::move(ap));
     }
     h->staged_keys.clear();
+}
+
+// Drain the Holder's per-glyph TextAnim staging into `clip.text_anim` (issue
+// 0038). Channels are 0..4 ⇒ {opacity, scale, translate_x, translate_y,
+// rotation}; out-of-range channels are ignored. The stagger_step crosses JNI
+// as microseconds (default 0 = lockstep). Cleared after consumption so the
+// next Text Clip starts fresh.
+void consume_staged_text_anim(Holder* h, avf::ClipDescriptor& clip) {
+    if (h->staged_text_anim_keys.empty() &&
+        h->staged_text_anim_stagger_us == 0) {
+        return;
+    }
+    constexpr int kTextAnimChannels = 5;
+    std::vector<avf::Keyframe> by_channel[kTextAnimChannels];
+    for (const auto& k : h->staged_text_anim_keys) {
+        if (k.channel < 0 || k.channel >= kTextAnimChannels) continue;
+        by_channel[k.channel].push_back(
+            avf::Keyframe{avf::ClockTime::from_microseconds(k.source_time_us),
+                          k.value, avf::Interp::Linear});
+    }
+    auto take = [&](int ch) {
+        return by_channel[ch].empty()
+                   ? avf::PropertyCurve{}
+                   : avf::PropertyCurve(std::move(by_channel[ch]));
+    };
+    clip.text_anim.opacity      = take(0);
+    clip.text_anim.scale        = take(1);
+    clip.text_anim.translate_x  = take(2);
+    clip.text_anim.translate_y  = take(3);
+    clip.text_anim.rotation     = take(4);
+    clip.text_anim.stagger_step =
+        avf::ClockTime::from_microseconds(h->staged_text_anim_stagger_us);
+    h->staged_text_anim_keys.clear();
+    h->staged_text_anim_stagger_us = 0;
 }
 
 // Cached jclass + FieldIDs for com/example/audio_video_framework_demo/EffectInstance.
@@ -224,6 +266,97 @@ void effects_from_jarray(JNIEnv* env, jobjectArray jeffects,
         }
         env->DeleteLocalRef(jinst);
     }
+}
+
+// Cached jclass + FieldIDs for com/example/audio_video_framework_demo/TextStyle.
+// Same lazy-FieldID pattern as EffectInstanceJni (ADR-0012); keeps the styled
+// TextSpec from exploding nativeAddTextClip into a dozen extra primitive params
+// (ADR-0036 — TextSpec crosses JNI as a data class).
+struct TextStyleJni {
+    jclass   cls = nullptr;  // global ref
+    jfieldID f_outline_w = nullptr, f_outline_rgba = nullptr;
+    jfieldID f_sh_on = nullptr, f_sh_dx = nullptr, f_sh_dy = nullptr,
+             f_sh_soft = nullptr, f_sh_rgba = nullptr;
+    jfieldID f_bg_on = nullptr, f_bg_rgba = nullptr, f_bg_radius = nullptr,
+             f_bg_pad = nullptr;
+    jfieldID f_align = nullptr, f_letter = nullptr, f_line = nullptr,
+             f_wrap = nullptr;
+    bool initialised = false;
+
+    bool ensure(JNIEnv* env) {
+        if (initialised) return true;
+        jclass local = env->FindClass(
+            "com/example/audio_video_framework_demo/TextStyle");
+        if (!local) {
+            LOGE("FindClass(TextStyle) failed");
+            if (env->ExceptionCheck()) env->ExceptionClear();
+            return false;
+        }
+        cls = static_cast<jclass>(env->NewGlobalRef(local));
+        env->DeleteLocalRef(local);
+        if (!cls) return false;
+        f_outline_w    = env->GetFieldID(cls, "outlineWidth", "F");
+        f_outline_rgba = env->GetFieldID(cls, "outlineRgba", "J");
+        f_sh_on        = env->GetFieldID(cls, "shadowEnabled", "Z");
+        f_sh_dx        = env->GetFieldID(cls, "shadowDx", "F");
+        f_sh_dy        = env->GetFieldID(cls, "shadowDy", "F");
+        f_sh_soft      = env->GetFieldID(cls, "shadowSoftness", "F");
+        f_sh_rgba      = env->GetFieldID(cls, "shadowRgba", "J");
+        f_bg_on        = env->GetFieldID(cls, "backgroundEnabled", "Z");
+        f_bg_rgba      = env->GetFieldID(cls, "backgroundRgba", "J");
+        f_bg_radius    = env->GetFieldID(cls, "backgroundRadius", "F");
+        f_bg_pad       = env->GetFieldID(cls, "backgroundPadding", "F");
+        f_align        = env->GetFieldID(cls, "align", "I");
+        f_letter       = env->GetFieldID(cls, "letterSpacing", "F");
+        f_line         = env->GetFieldID(cls, "lineSpacing", "F");
+        f_wrap         = env->GetFieldID(cls, "wrapWidth", "F");
+        if (!f_outline_w || !f_outline_rgba || !f_sh_on || !f_bg_on || !f_align ||
+            !f_wrap) {
+            LOGE("TextStyle fields not found");
+            if (env->ExceptionCheck()) env->ExceptionClear();
+            return false;
+        }
+        initialised = true;
+        return true;
+    }
+};
+
+TextStyleJni& text_style_jni() {
+    static TextStyleJni j;
+    return j;
+}
+
+// Apply a TextStyle jobject onto a TextSpec's style fields. A null style leaves
+// the spec at plain-fill defaults.
+void apply_text_style(JNIEnv* env, jobject jstyle, avf::TextSpec& spec) {
+    if (!jstyle) return;
+    auto& j = text_style_jni();
+    if (!j.ensure(env)) return;
+
+    spec.outline.width = env->GetFloatField(jstyle, j.f_outline_w);
+    spec.outline.rgba =
+        static_cast<std::uint32_t>(env->GetLongField(jstyle, j.f_outline_rgba));
+
+    spec.shadow.enabled  = env->GetBooleanField(jstyle, j.f_sh_on) == JNI_TRUE;
+    spec.shadow.dx       = env->GetFloatField(jstyle, j.f_sh_dx);
+    spec.shadow.dy       = env->GetFloatField(jstyle, j.f_sh_dy);
+    spec.shadow.softness = env->GetFloatField(jstyle, j.f_sh_soft);
+    spec.shadow.rgba =
+        static_cast<std::uint32_t>(env->GetLongField(jstyle, j.f_sh_rgba));
+
+    spec.background.enabled = env->GetBooleanField(jstyle, j.f_bg_on) == JNI_TRUE;
+    spec.background.rgba =
+        static_cast<std::uint32_t>(env->GetLongField(jstyle, j.f_bg_rgba));
+    spec.background.radius  = env->GetFloatField(jstyle, j.f_bg_radius);
+    spec.background.padding = env->GetFloatField(jstyle, j.f_bg_pad);
+
+    const jint a = env->GetIntField(jstyle, j.f_align);
+    spec.align = a == 1   ? avf::TextSpec::Align::Center
+                 : a == 2 ? avf::TextSpec::Align::Right
+                          : avf::TextSpec::Align::Left;
+    spec.letter_spacing = env->GetFloatField(jstyle, j.f_letter);
+    spec.line_spacing   = env->GetFloatField(jstyle, j.f_line);
+    spec.wrap_width     = env->GetFloatField(jstyle, j.f_wrap);
 }
 
 void wire_callbacks(Holder* h) {
@@ -434,6 +567,32 @@ JNI_FN(jboolean, nativeStageKeyframe)(JNIEnv*, jobject, jlong handle,
     return JNI_TRUE;
 }
 
+// Stage one per-glyph TextAnim Keyframe for the NEXT addTextClip (issue
+// 0038). `channel`: 0=opacity, 1=scale, 2=translate_x, 3=translate_y,
+// 4=rotation. Disjoint from the whole-block stageKeyframe staging.
+JNI_FN(jboolean, nativeStageTextAnimKeyframe)(JNIEnv*, jobject, jlong handle,
+                                              jint channel,
+                                              jlong sourceTimeUs,
+                                              jfloat value) {
+    auto* h = holder_of(handle);
+    if (!h) return JNI_FALSE;
+    h->staged_text_anim_keys.push_back({static_cast<int>(channel),
+                                         static_cast<int64_t>(sourceTimeUs),
+                                         value});
+    return JNI_TRUE;
+}
+
+// Stage the stagger_step (microseconds) for the NEXT addTextClip (issue
+// 0038). 0 (default) ⇒ every glyph evaluates its curves at the same
+// clip-relative time (lockstep).
+JNI_FN(jboolean, nativeStageTextAnimStaggerStep)(JNIEnv*, jobject, jlong handle,
+                                                 jlong stepUs) {
+    auto* h = holder_of(handle);
+    if (!h) return JNI_FALSE;
+    h->staged_text_anim_stagger_us = static_cast<int64_t>(stepUs);
+    return JNI_TRUE;
+}
+
 JNI_FN(jboolean, nativeAddClipFull)(JNIEnv* env, jobject, jlong handle,
                                     jstring juri, jobjectArray jeffects,
                                     jlong sourceInUs, jlong sourceOutUs,
@@ -525,7 +684,8 @@ JNI_FN(jboolean, nativeAddTextClip)(JNIEnv* env, jobject, jlong handle,
                                     jlong timelineStartUs, jlong durationUs,
                                     jfloat jsize, jlong jfillRgba,
                                     jfloat jdstX, jfloat jdstY,
-                                    jfloat jdstW, jfloat jdstH) {
+                                    jfloat jdstW, jfloat jdstH,
+                                    jobject jstyle) {
     auto* h = holder_of(handle);
     if (!h || !jcontent) return JNI_FALSE;
 
@@ -551,10 +711,20 @@ JNI_FN(jboolean, nativeAddTextClip)(JNIEnv* env, jobject, jlong handle,
     clip.text.content   = std::move(content);
     clip.text.size      = jsize > 0.0f ? jsize : 0.08f;
     clip.text.fill_rgba = static_cast<std::uint32_t>(jfillRgba);
+    apply_text_style(env, jstyle, clip.text);
     clip.dst_rect.x     = jdstX;
     clip.dst_rect.y     = jdstY;
     clip.dst_rect.w     = jdstW;
     clip.dst_rect.h     = jdstH;
+
+    // Drain any staged Keyframes into the Text Clip's animated_properties, so a
+    // Text Clip animates like any other clip (ADR-0033/0036). For a still clip the
+    // engine evaluates these curves in clip-relative timeline-time, so a Keyframe
+    // staged at t ms plays at t ms into the overlay's span (entrance animations).
+    consume_staged_keyframes(h, clip);
+    // Per-glyph stagger animation (issue 0038): disjoint staging, lands on
+    // clip.text_anim. Empty staging ⇒ static cache fast path (ADR-0036 §8).
+    consume_staged_text_anim(h, clip);
 
     auto r = h->editor->add_clip(std::move(clip));
     if (!r) {

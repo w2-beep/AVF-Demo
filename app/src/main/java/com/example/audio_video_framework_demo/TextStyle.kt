@@ -27,6 +27,20 @@ data class TextStyle(
     val letterSpacing: Float = 0.0f,           // em fraction
     val lineSpacing: Float = 1.0f,             // multiplier of natural line height
     val wrapWidth: Float = 0.0f,               // canvas-width fraction; 0 = no wrap
+    // Gradient Fill (CONTEXT "Gradient Fill"): >= 2 stops switch the fill to a
+    // whole-block linear gradient at [gradientAngle] (visual degrees, clockwise
+    // from +x). Stop positions are [0,1] along the axis; colours 0xRRGGBBAA. With
+    // fewer than 2 stops the fill stays the solid colour passed to addTextClip.
+    val gradientAngle: Float = 90.0f,
+    val gradientStopPositions: FloatArray = floatArrayOf(),
+    val gradientStopColors: LongArray = longArrayOf(),
+    // 外发光 (CONTEXT "Glow"): a soft coloured bloom under the text. [glowRadius]
+    // is an em fraction (bloom reach beyond the outline); [glowIntensity] scales
+    // the bloom opacity. 0xRRGGBBAA colour as [Long] to keep the top alpha bit.
+    val glowEnabled: Boolean = false,
+    val glowRgba: Long = 0xFFFFFFFFL,
+    val glowRadius: Float = 0.0f,               // em fraction
+    val glowIntensity: Float = 1.0f,
 ) {
     companion object {
         const val ALIGN_LEFT = 0

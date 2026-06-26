@@ -1304,6 +1304,30 @@ class EditorActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 shadowRgba = 0x000000A0L,
             ),
         ),
+        StylePreset(
+            "彩虹渐变 Rainbow",  // whole-block vertical Gradient Fill + thin outline
+            style = TextStyle(
+                gradientAngle = 90.0f,  // top→bottom
+                gradientStopPositions = floatArrayOf(0.0f, 0.5f, 1.0f),
+                gradientStopColors = longArrayOf(
+                    0xFF3B30FFL,  // red
+                    0xFFCC00FFL,  // yellow
+                    0x00C2FFFFL,  // cyan
+                ),
+                outlineWidth = 0.05f,
+                outlineRgba = 0x000000FFL,
+            ),
+        ),
+        StylePreset(
+            "霓虹发光 Neon",  // soft cyan 外发光 bloom under white text
+            fillRgba = 0xFFFFFFFFL,
+            style = TextStyle(
+                glowEnabled = true,
+                glowRgba = 0x00E5FFFFL,  // cyan
+                glowRadius = 0.25f,
+                glowIntensity = 1.2f,
+            ),
+        ),
     )
 
     // Text Clip entrance-animation presets (文字关键帧动画, ADR-0033/0036). Each is a

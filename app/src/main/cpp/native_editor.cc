@@ -12,6 +12,8 @@
 #include <android/native_window.h>
 #include <android/native_window_jni.h>
 
+#include <algorithm>
+#include <cstdint>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -281,6 +283,9 @@ struct TextStyleJni {
              f_bg_pad = nullptr;
     jfieldID f_align = nullptr, f_letter = nullptr, f_line = nullptr,
              f_wrap = nullptr;
+    jfieldID f_grad_angle = nullptr, f_grad_pos = nullptr, f_grad_col = nullptr;
+    jfieldID f_glow_on = nullptr, f_glow_rgba = nullptr, f_glow_radius = nullptr,
+             f_glow_int = nullptr;
     bool initialised = false;
 
     bool ensure(JNIEnv* env) {
@@ -310,8 +315,16 @@ struct TextStyleJni {
         f_letter       = env->GetFieldID(cls, "letterSpacing", "F");
         f_line         = env->GetFieldID(cls, "lineSpacing", "F");
         f_wrap         = env->GetFieldID(cls, "wrapWidth", "F");
+        f_grad_angle   = env->GetFieldID(cls, "gradientAngle", "F");
+        f_grad_pos     = env->GetFieldID(cls, "gradientStopPositions", "[F");
+        f_grad_col     = env->GetFieldID(cls, "gradientStopColors", "[J");
+        f_glow_on      = env->GetFieldID(cls, "glowEnabled", "Z");
+        f_glow_rgba    = env->GetFieldID(cls, "glowRgba", "J");
+        f_glow_radius  = env->GetFieldID(cls, "glowRadius", "F");
+        f_glow_int     = env->GetFieldID(cls, "glowIntensity", "F");
         if (!f_outline_w || !f_outline_rgba || !f_sh_on || !f_bg_on || !f_align ||
-            !f_wrap) {
+            !f_wrap || !f_grad_angle || !f_grad_pos || !f_grad_col ||
+            !f_glow_on || !f_glow_radius) {
             LOGE("TextStyle fields not found");
             if (env->ExceptionCheck()) env->ExceptionClear();
             return false;
@@ -357,6 +370,40 @@ void apply_text_style(JNIEnv* env, jobject jstyle, avf::TextSpec& spec) {
     spec.letter_spacing = env->GetFloatField(jstyle, j.f_letter);
     spec.line_spacing   = env->GetFloatField(jstyle, j.f_line);
     spec.wrap_width     = env->GetFloatField(jstyle, j.f_wrap);
+
+    // Gradient Fill (CONTEXT "Gradient Fill"): angle + two parallel arrays
+    // (positions, colours). The engine treats < 2 stops as solid fill.
+    spec.gradient.angle_deg = env->GetFloatField(jstyle, j.f_grad_angle);
+    spec.gradient.stops.clear();
+    {
+        auto jpos = static_cast<jfloatArray>(
+            env->GetObjectField(jstyle, j.f_grad_pos));
+        auto jcol = static_cast<jlongArray>(
+            env->GetObjectField(jstyle, j.f_grad_col));
+        if (jpos && jcol) {
+            const jsize n = std::min(env->GetArrayLength(jpos),
+                                     env->GetArrayLength(jcol));
+            jfloat* p = env->GetFloatArrayElements(jpos, nullptr);
+            jlong*  c = env->GetLongArrayElements(jcol, nullptr);
+            for (jsize i = 0; i < n; ++i) {
+                avf::TextSpec::GradientStop s;
+                s.position = static_cast<float>(p[i]);
+                s.rgba     = static_cast<std::uint32_t>(c[i]);
+                spec.gradient.stops.push_back(s);
+            }
+            env->ReleaseFloatArrayElements(jpos, p, JNI_ABORT);
+            env->ReleaseLongArrayElements(jcol, c, JNI_ABORT);
+        }
+        if (jpos) env->DeleteLocalRef(jpos);
+        if (jcol) env->DeleteLocalRef(jcol);
+    }
+
+    // 外发光 (CONTEXT "Glow").
+    spec.glow.enabled   = env->GetBooleanField(jstyle, j.f_glow_on) == JNI_TRUE;
+    spec.glow.rgba =
+        static_cast<std::uint32_t>(env->GetLongField(jstyle, j.f_glow_rgba));
+    spec.glow.radius    = env->GetFloatField(jstyle, j.f_glow_radius);
+    spec.glow.intensity = env->GetFloatField(jstyle, j.f_glow_int);
 }
 
 void wire_callbacks(Holder* h) {

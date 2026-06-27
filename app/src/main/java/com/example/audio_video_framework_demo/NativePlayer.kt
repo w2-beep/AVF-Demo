@@ -144,5 +144,13 @@ class NativePlayer(context: Context) {
 
         @JvmStatic
         private external fun nativeInstallLogSink(absolutePath: String): Boolean
+
+        /**
+         * Route a host (Kotlin) log line into avf's Logger so it lands in the
+         * same file/logcat sink as native logs (unified "看日志"). [level] is the
+         * avf::LogLevel ordinal: 0=Trace, 1=Debug, 2=Info, 3=Warn, 4=Error.
+         */
+        @JvmStatic
+        external fun nativeLog(level: Int, tag: String, message: String)
     }
 }

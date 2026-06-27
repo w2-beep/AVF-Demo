@@ -1,0 +1,71 @@
+package com.example.audio_video_framework_demo.studio
+
+import com.example.audio_video_framework_demo.studio.model.EditProject
+
+/** A media file chosen for import (path already resolved by the picker). */
+data class ImportSource(
+    val path: String,
+    val durationUs: Long,
+    val displayName: String,
+)
+
+/**
+ * Everything the Compose UI renders. Single immutable snapshot exposed as a
+ * StateFlow by [StudioViewModel] (MVI, ADR-0001). [project] is the host-owned
+ * Timeline; the rest is ephemeral UI state.
+ */
+data class StudioUiState(
+    val project: EditProject = EditProject(),
+    val selectedClipId: String? = null,
+    val playheadUs: Long = 0L,
+    val durationUs: Long = 0L,
+    val isPlaying: Boolean = false,
+    /** A native rebuild is in flight; UI keeps the last frame, shows a spinner. */
+    val isRebuilding: Boolean = false,
+    /** Bottom-sheet tool id currently open (null = closed). */
+    val activeTool: String? = null,
+    /** Timeline zoom (CapCut px-per-second). */
+    val pxPerSecond: Float = 80f,
+    val canUndo: Boolean = false,
+    val canRedo: Boolean = false,
+    val exporting: Boolean = false,
+    val exportProgress: Float = 0f,
+    /** Transient one-shot user message (toast); cleared via [EditorIntent.ConsumeMessage]. */
+    val message: String? = null,
+) {
+    val selectedClip get() = selectedClipId?.let { project.findClip(it) }
+    val hasContent: Boolean get() = !project.isEmpty
+}
+
+/**
+ * The full UI command vocabulary. Project-mutating intents go through the pure
+ * reducer + a debounced native rebuild; transport/selection/ui intents touch
+ * only [StudioUiState].
+ */
+sealed interface EditorIntent {
+    // --- project edits (commit -> rebuild) ---
+    data class Import(val sources: List<ImportSource>) : EditorIntent
+    object SplitAtPlayhead : EditorIntent
+    object DeleteSelected : EditorIntent
+    object DuplicateSelected : EditorIntent
+    data class MoveSelected(val toTimelineUs: Long) : EditorIntent
+    data class TrimSelected(val newSourceInUs: Long, val newSourceOutUs: Long) : EditorIntent
+    data class SetSpeedSelected(val speed: Float, val pitchFollow: Boolean) : EditorIntent
+    data class AddText(val text: String) : EditorIntent
+    object Undo : EditorIntent
+    object Redo : EditorIntent
+
+    // --- transport (no rebuild) ---
+    object PlayPause : EditorIntent
+    data class Seek(val toTimelineUs: Long, val interactive: Boolean) : EditorIntent
+    data class StepFrames(val frames: Int) : EditorIntent
+
+    // --- selection / ui-only ---
+    data class Select(val clipId: String?) : EditorIntent
+    data class SelectTool(val toolId: String?) : EditorIntent
+    data class SetZoom(val pxPerSecond: Float) : EditorIntent
+
+    // --- export / misc ---
+    object Export : EditorIntent
+    object ConsumeMessage : EditorIntent
+}

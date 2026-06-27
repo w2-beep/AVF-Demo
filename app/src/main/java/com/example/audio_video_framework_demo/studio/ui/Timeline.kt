@@ -1,0 +1,393 @@
+package com.example.audio_video_framework_demo.studio.ui
+
+import android.graphics.Paint
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculatePan
+import androidx.compose.foundation.gestures.calculateZoom
+import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.drawscope.DrawScope
+import androidx.compose.ui.graphics.nativeCanvas
+import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChanged
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.dp
+import com.example.audio_video_framework_demo.studio.EditorIntent
+import com.example.audio_video_framework_demo.studio.StudioUiState
+import com.example.audio_video_framework_demo.studio.model.EditClip
+import com.example.audio_video_framework_demo.studio.model.EditTrack
+import com.example.audio_video_framework_demo.studio.model.TrackKind
+import kotlin.math.roundToInt
+
+private val RulerH = 26.dp
+private val VideoH = 58.dp
+private val AudioH = 18.dp
+private val TextRowH = 30.dp
+private val HandleW = 18.dp
+private val LaneGap = 4.dp
+
+/**
+ * 剪映-model Timeline: a fixed center playhead with content that scrolls under it
+ * (drag = seek, pinch = zoom px/s). Tap selects a Clip; the selected Clip shows
+ * draggable trim handles + a move body. Thumbnails are placeholders (UI-only,
+ * ADR-0001 — backend filmstrip pending), drawn via [ThumbnailProvider].
+ */
+@Composable
+fun Timeline(
+    state: StudioUiState,
+    onIntent: (EditorIntent) -> Unit,
+    modifier: Modifier = Modifier,
+    thumbnails: ThumbnailProvider = PlaceholderThumbnails,
+) {
+    val density = LocalDensity.current
+    val pps = state.pxPerSecond
+    val pxPerUs = pps / 1_000_000f
+    val playheadUs = state.playheadUs
+    val textTracks = remember(state.project) { state.project.tracks.filter { it.kind == TrackKind.Text } }
+
+    // Latest values for gesture callbacks, so the scrub/zoom pointerInput does NOT
+    // restart mid-drag (keying it on playhead/pps would cancel the live gesture
+    // and the preview would only move one frame). Read .value inside callbacks.
+    val playheadState = rememberUpdatedState(state.playheadUs)
+    val ppsState = rememberUpdatedState(pps)
+    val durationState = rememberUpdatedState(state.durationUs)
+
+    // Live gesture previews (committed on release so the canvas stays cheap).
+    var dragOffsetPx by remember { mutableStateOf(0f) }
+    var trimLeftPx by remember { mutableStateOf(0f) }
+    var trimRightPx by remember { mutableStateOf(0f) }
+
+    BoxWithConstraints(modifier) {
+        val widthPx = with(density) { maxWidth.toPx() }
+        val centerX = widthPx / 2f
+        val rulerPx = with(density) { RulerH.toPx() }
+        val videoTop = rulerPx
+        val videoPx = with(density) { VideoH.toPx() }
+        val audioTop = videoTop + videoPx
+        val audioPx = with(density) { AudioH.toPx() }
+        val textTop = audioTop + audioPx + with(density) { LaneGap.toPx() }
+        val textRowPx = with(density) { TextRowH.toPx() }
+
+        fun usToX(us: Long) = centerX + (us - playheadUs) * pxPerUs
+
+        Canvas(
+            modifier = Modifier
+                .fillMaxSize()
+                // Combined scrub (1-finger pan = seek) + pinch (zoom px/s). Keyed on
+                // a stable value and accumulated locally so a seek does not restart
+                // the gesture; commit (interactive=false) on release.
+                .pointerInput(Unit) {
+                    awaitEachGesture {
+                        awaitFirstDown(requireUnconsumed = false)
+                        var liveUs = playheadState.value
+                        var moved = false
+                        var pressed = true
+                        while (pressed) {
+                            val event = awaitPointerEvent()
+                            val zoom = event.calculateZoom()
+                            if (zoom != 1f) {
+                                onIntent(EditorIntent.SetZoom((ppsState.value * zoom).coerceIn(20f, 320f)))
+                            }
+                            val panX = event.calculatePan().x
+                            if (panX != 0f) {
+                                val curPxPerUs = ppsState.value / 1_000_000f
+                                liveUs = (liveUs - (panX / curPxPerUs).toLong())
+                                    .coerceIn(0L, durationState.value.coerceAtLeast(0L))
+                                onIntent(EditorIntent.Seek(liveUs, interactive = true))
+                                moved = true
+                                event.changes.forEach { if (it.positionChanged()) it.consume() }
+                            }
+                            pressed = event.changes.any { it.pressed }
+                        }
+                        if (moved) onIntent(EditorIntent.Seek(liveUs, interactive = false))
+                    }
+                }
+                .pointerInput(state.project) {
+                    detectTapGestures(
+                        onTap = { pos ->
+                            val tappedUs = playheadState.value + ((pos.x - centerX) / (ppsState.value / 1_000_000f)).toLong()
+                            val hit = hitTest(state.project.tracks, tappedUs, pos.y, videoTop, videoPx, textTop, textRowPx, textTracks)
+                            onIntent(EditorIntent.Select(hit?.id))
+                        },
+                    )
+                },
+        ) {
+            drawRuler(this, centerX, playheadUs, pxPerUs, rulerPx, density)
+
+            // Video track + audio lane (audio = placeholder mirror of video clips).
+            state.project.mainVideoTrack?.let { vt ->
+                for (clip in vt.sortedClips) {
+                    drawClipBlock(this, clip, usToX(clip.timelineStartUs), clip.timelineDurationUs * pxPerUs, videoTop, videoPx, state.selectedClipId == clip.id, thumbnails)
+                    drawAudioLane(this, usToX(clip.timelineStartUs), clip.timelineDurationUs * pxPerUs, audioTop, audioPx)
+                }
+            }
+
+            // Text tracks (stacked overlays).
+            textTracks.forEachIndexed { i, tt ->
+                val top = textTop + i * (textRowPx + 2f)
+                for (clip in tt.sortedClips) {
+                    drawTextClipBlock(this, clip, usToX(clip.timelineStartUs), clip.timelineDurationUs * pxPerUs, top, textRowPx, state.selectedClipId == clip.id)
+                }
+            }
+
+            // Fixed center playhead.
+            drawRect(
+                color = StudioColors.Playhead,
+                topLeft = Offset(centerX - 1.5f, 0f),
+                size = Size(3f, size.height),
+            )
+        }
+
+        // --- Selected-clip overlays: move body + trim handles ---
+        val sel = state.selectedClip
+        if (sel != null) {
+            val track = state.project.trackOf(sel.id)
+            val (rowTop, rowH) = rowOf(sel, track, videoTop, videoPx, textTop, textRowPx, textTracks)
+            val baseLeft = usToX(sel.timelineStartUs)
+            val baseW = sel.timelineDurationUs * pxPerUs
+            val handleWpx = with(density) { HandleW.toPx() }
+
+            val left = baseLeft + dragOffsetPx + trimLeftPx
+            val width = (baseW + trimRightPx - trimLeftPx).coerceAtLeast(handleWpx)
+
+            // Move body (drag to reposition).
+            Box(
+                Modifier
+                    .offset { IntOffset(left.roundToInt(), rowTop.roundToInt()) }
+                    .size(with(density) { width.toDp() }, with(density) { rowH.toDp() })
+                    .pointerInput(sel.id, pps) {
+                        detectDragGestures(
+                            onDragEnd = {
+                                onIntent(EditorIntent.MoveSelected((sel.timelineStartUs + (dragOffsetPx / pxPerUs).toLong()).coerceAtLeast(0L)))
+                                dragOffsetPx = 0f
+                            },
+                            onDrag = { change, drag -> change.consume(); dragOffsetPx += drag.x },
+                        )
+                    },
+            )
+
+            // Left trim handle.
+            Box(
+                Modifier
+                    .offset { IntOffset((left - handleWpx).roundToInt(), rowTop.roundToInt()) }
+                    .size(with(density) { HandleW }, with(density) { rowH.toDp() })
+                    .clip(RoundedCornerShape(4.dp))
+                    .background(StudioColors.Accent)
+                    .pointerInput(sel.id, pps) {
+                        detectDragGestures(
+                            onDragEnd = {
+                                commitLeftTrim(sel, trimLeftPx, pxPerUs, onIntent)
+                                trimLeftPx = 0f
+                            },
+                            onDrag = { change, drag -> change.consume(); trimLeftPx += drag.x },
+                        )
+                    },
+            )
+
+            // Right trim handle.
+            Box(
+                Modifier
+                    .offset { IntOffset((left + width).roundToInt(), rowTop.roundToInt()) }
+                    .size(with(density) { HandleW }, with(density) { rowH.toDp() })
+                    .clip(RoundedCornerShape(4.dp))
+                    .background(StudioColors.Accent)
+                    .pointerInput(sel.id, pps) {
+                        detectDragGestures(
+                            onDragEnd = {
+                                commitRightTrim(sel, trimRightPx, pxPerUs, onIntent)
+                                trimRightPx = 0f
+                            },
+                            onDrag = { change, drag -> change.consume(); trimRightPx += drag.x },
+                        )
+                    },
+            )
+        }
+    }
+}
+
+// --- gesture commit helpers ------------------------------------------------
+
+private fun commitLeftTrim(clip: EditClip, dxPx: Float, pxPerUs: Float, onIntent: (EditorIntent) -> Unit) {
+    val dxTimelineUs = (dxPx / pxPerUs).toLong()
+    if (clip.isStill) {
+        // Drag left edge = move the still's start.
+        onIntent(EditorIntent.MoveSelected((clip.timelineStartUs + dxTimelineUs).coerceAtLeast(0L)))
+    } else {
+        val newIn = clip.sourceInUs + (dxTimelineUs * clip.speed).toLong()
+        onIntent(EditorIntent.TrimSelected(newIn.coerceAtLeast(0L), clip.effectiveSourceOutUs))
+    }
+}
+
+private fun commitRightTrim(clip: EditClip, dxPx: Float, pxPerUs: Float, onIntent: (EditorIntent) -> Unit) {
+    val dxTimelineUs = (dxPx / pxPerUs).toLong()
+    if (clip.isStill) {
+        val newDur = (clip.stillDurationUs + dxTimelineUs).coerceAtLeast(100_000L)
+        onIntent(EditorIntent.TrimSelected(0L, newDur))
+    } else {
+        val newOut = clip.effectiveSourceOutUs + (dxTimelineUs * clip.speed).toLong()
+        onIntent(EditorIntent.TrimSelected(clip.sourceInUs, newOut.coerceAtLeast(clip.sourceInUs + 100_000L)))
+    }
+}
+
+private fun hitTest(
+    tracks: List<EditTrack>,
+    atUs: Long,
+    y: Float,
+    videoTop: Float,
+    videoPx: Float,
+    textTop: Float,
+    textRowPx: Float,
+    textTracks: List<EditTrack>,
+): EditClip? {
+    if (y in videoTop..(videoTop + videoPx)) {
+        return tracks.firstOrNull { it.kind == TrackKind.Video }
+            ?.clips?.firstOrNull { atUs in it.timelineStartUs until it.timelineEndUs }
+    }
+    textTracks.forEachIndexed { i, tt ->
+        val top = textTop + i * (textRowPx + 2f)
+        if (y in top..(top + textRowPx)) {
+            return tt.clips.firstOrNull { atUs in it.timelineStartUs until it.timelineEndUs }
+        }
+    }
+    return null
+}
+
+private fun rowOf(
+    clip: EditClip,
+    track: EditTrack?,
+    videoTop: Float,
+    videoPx: Float,
+    textTop: Float,
+    textRowPx: Float,
+    textTracks: List<EditTrack>,
+): Pair<Float, Float> {
+    if (track == null || track.kind == TrackKind.Video) return videoTop to videoPx
+    val idx = textTracks.indexOfFirst { it.id == track.id }.coerceAtLeast(0)
+    return (textTop + idx * (textRowPx + 2f)) to textRowPx
+}
+
+// --- drawing ---------------------------------------------------------------
+
+private fun drawRuler(scope: DrawScope, centerX: Float, playheadUs: Long, pxPerUs: Float, rulerPx: Float, density: Density) = with(scope) {
+    drawRect(StudioColors.Surface, topLeft = Offset(0f, 0f), size = Size(size.width, rulerPx))
+    // Choose a "nice" tick interval so labels stay ~80px apart.
+    val targetPx = 90f
+    val rawUs = targetPx / pxPerUs
+    val stepUs = niceStepUs(rawUs.toLong())
+    val firstTickUs = ((playheadUs - (centerX / pxPerUs).toLong()) / stepUs) * stepUs
+    val paint = Paint().apply {
+        color = StudioColors.OnSurfaceMuted.toArgb()
+        textSize = with(density) { 10.dp.toPx() }
+        isAntiAlias = true
+    }
+    var t = firstTickUs
+    while (true) {
+        val x = centerX + (t - playheadUs) * pxPerUs
+        if (x > size.width + 40f) break
+        if (x >= -40f) {
+            drawLine(StudioColors.OnSurfaceMuted, Offset(x, rulerPx - 8f), Offset(x, rulerPx), strokeWidth = 1.5f)
+            drawContext.canvas.nativeCanvas.drawText(formatUs(t), x + 4f, rulerPx - 10f, paint)
+        }
+        t += stepUs
+    }
+}
+
+private fun drawClipBlock(
+    scope: DrawScope, clip: EditClip, leftX: Float, widthPx: Float,
+    top: Float, heightPx: Float, selected: Boolean, thumbnails: ThumbnailProvider,
+) = with(scope) {
+    if (leftX + widthPx < 0f || leftX > size.width) return@with
+    val tint = placeholderTint(clip.id)
+    drawRoundRectCompat(tint, leftX, top, widthPx, heightPx, 8f)
+    // Placeholder filmstrip: faint vertical frame separators (real thumbs later).
+    val frameW = 40f
+    var fx = leftX
+    while (fx < leftX + widthPx) {
+        drawLine(Color(0x22FFFFFF), Offset(fx, top), Offset(fx, top + heightPx), strokeWidth = 1f)
+        fx += frameW
+    }
+    if (clip.speed != 1f) {
+        drawRoundRectCompat(Color(0xCC000000), leftX + 6f, top + heightPx - 22f, 52f, 16f, 4f)
+    }
+    if (selected) drawSelection(scope, leftX, top, widthPx, heightPx)
+}
+
+private fun drawTextClipBlock(
+    scope: DrawScope, clip: EditClip, leftX: Float, widthPx: Float,
+    top: Float, heightPx: Float, selected: Boolean,
+) = with(scope) {
+    if (leftX + widthPx < 0f || leftX > size.width) return@with
+    drawRoundRectCompat(StudioColors.TrackText, leftX, top, widthPx, heightPx, 6f)
+    if (selected) drawSelection(scope, leftX, top, widthPx, heightPx)
+}
+
+private fun drawAudioLane(scope: DrawScope, leftX: Float, widthPx: Float, top: Float, heightPx: Float) = with(scope) {
+    if (leftX + widthPx < 0f || leftX > size.width) return@with
+    drawRoundRectCompat(StudioColors.TrackAudio, leftX, top, widthPx, heightPx, 4f)
+    // Placeholder waveform: a centred dotted line (real waveform later).
+    val midY = top + heightPx / 2f
+    var wx = leftX + 4f
+    while (wx < leftX + widthPx - 4f) {
+        drawLine(Color(0x55FFFFFF), Offset(wx, midY - 3f), Offset(wx, midY + 3f), strokeWidth = 1.5f)
+        wx += 6f
+    }
+}
+
+private fun drawSelection(scope: DrawScope, leftX: Float, top: Float, widthPx: Float, heightPx: Float) = with(scope) {
+    drawRoundRectCompat(StudioColors.SelectionBorder, leftX, top, widthPx, heightPx, 8f, fill = false, stroke = 3f)
+}
+
+private fun DrawScope.drawRoundRectCompat(
+    color: Color, left: Float, top: Float, width: Float, height: Float, radius: Float,
+    fill: Boolean = true, stroke: Float = 0f,
+) {
+    val cr = androidx.compose.ui.geometry.CornerRadius(radius, radius)
+    if (fill) {
+        drawRoundRect(color, Offset(left, top), Size(width, height), cr)
+    } else {
+        drawRoundRect(
+            color, Offset(left, top), Size(width, height), cr,
+            style = androidx.compose.ui.graphics.drawscope.Stroke(width = stroke),
+        )
+    }
+}
+
+// --- formatting ------------------------------------------------------------
+
+private fun niceStepUs(raw: Long): Long {
+    val steps = listOf(
+        100_000L, 200_000L, 500_000L, 1_000_000L, 2_000_000L, 5_000_000L,
+        10_000_000L, 30_000_000L, 60_000_000L, 120_000_000L, 300_000_000L,
+    )
+    return steps.firstOrNull { it >= raw } ?: steps.last()
+}
+
+private fun formatUs(us: Long): String {
+    val totalSec = us / 1_000_000
+    val m = totalSec / 60
+    val s = totalSec % 60
+    return "%d:%02d".format(m, s)
+}

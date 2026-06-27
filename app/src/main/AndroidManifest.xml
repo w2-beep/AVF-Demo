@@ -44,6 +44,12 @@
         <activity
             android:name=".EditorActivity"
             android:exported="false" />
+
+        <activity
+            android:name=".studio.StudioActivity"
+            android:exported="false"
+            android:configChanges="orientation|screenSize|keyboardHidden"
+            android:theme="@style/Theme.AudioVideoFrameworkDemo.Studio" />
     </application>
 
 </manifest>

@@ -1,0 +1,165 @@
+package com.example.audio_video_framework_demo.studio.model
+
+import com.example.audio_video_framework_demo.studio.model.EditProject.Companion.MAIN_VIDEO_TRACK
+import com.example.audio_video_framework_demo.studio.model.EditProject.Companion.TEXT_TRACK_PREFIX
+
+/**
+ * The pure editing vocabulary (MVI, ADR-0001). Each [ProjectEdit] maps to one
+ * pure transform [EditProject.apply] returning a new immutable [EditProject].
+ * All ids are supplied by the caller so the reducer stays deterministic and
+ * host-testable. The Video track is kept gapless (剪映 main-track behaviour);
+ * Text tracks allow free placement (overlays), stacking onto a new track when
+ * two text clips would overlap.
+ */
+sealed interface ProjectEdit {
+    /** Append already-formed clips to the end of the main Video track. */
+    data class Import(val clips: List<EditClip>) : ProjectEdit
+
+    /** Split the clip at an absolute timeline position; [newClipId] names the
+     *  right half. */
+    data class Split(val clipId: String, val atTimelineUs: Long, val newClipId: String) : ProjectEdit
+
+    data class Delete(val clipId: String) : ProjectEdit
+
+    /** Reorder a clip to an absolute timeline position (Video track re-packs
+     *  gaplessly; Text track positions freely). */
+    data class Move(val clipId: String, val toTimelineUs: Long) : ProjectEdit
+
+    /** Re-trim a clip. For a still clip the args are treated as the desired
+     *  duration range (out-in). */
+    data class Trim(val clipId: String, val newSourceInUs: Long, val newSourceOutUs: Long) : ProjectEdit
+
+    data class SetSpeed(val clipId: String, val speed: Float, val pitchFollow: Boolean) : ProjectEdit
+
+    /** Add a pre-formed Text Clip; placed on a text track at its timelineStart. */
+    data class AddText(val clip: EditClip) : ProjectEdit
+}
+
+fun EditProject.apply(edit: ProjectEdit): EditProject = when (edit) {
+    is ProjectEdit.Import -> applyImport(edit)
+    is ProjectEdit.Split -> applySplit(edit)
+    is ProjectEdit.Delete -> applyDelete(edit)
+    is ProjectEdit.Move -> applyMove(edit)
+    is ProjectEdit.Trim -> applyTrim(edit)
+    is ProjectEdit.SetSpeed -> applySetSpeed(edit)
+    is ProjectEdit.AddText -> applyAddText(edit)
+}
+
+// --- helpers ---------------------------------------------------------------
+
+/** Lay a Video track's clips gaplessly from 0 in timeline order (剪映 main track). */
+private fun packGapless(clips: List<EditClip>): List<EditClip> {
+    var cursor = 0L
+    return clips.sortedBy { it.timelineStartUs }.map { c ->
+        val placed = c.copy(timelineStartUs = cursor)
+        cursor += placed.timelineDurationUs
+        placed
+    }
+}
+
+private fun EditProject.replaceTrack(track: EditTrack): EditProject =
+    copy(tracks = tracks.map { if (it.id == track.id) track else it })
+
+private fun EditProject.repackedVideo(track: EditTrack): EditTrack =
+    if (track.kind == TrackKind.Video) track.copy(clips = packGapless(track.clips)) else track
+
+// --- edits -----------------------------------------------------------------
+
+private fun EditProject.applyImport(edit: ProjectEdit.Import): EditProject {
+    if (edit.clips.isEmpty()) return this
+    val main = mainVideoTrack ?: EditTrack(MAIN_VIDEO_TRACK, TrackKind.Video)
+    var cursor = main.endUs
+    val appended = edit.clips.map { c ->
+        val placed = c.copy(timelineStartUs = cursor)
+        cursor += placed.timelineDurationUs
+        placed
+    }
+    val merged = main.copy(clips = main.clips + appended)
+    return if (mainVideoTrack == null) copy(tracks = listOf(merged) + tracks) else replaceTrack(merged)
+}
+
+private fun EditProject.applySplit(edit: ProjectEdit.Split): EditProject {
+    val track = trackOf(edit.clipId) ?: return this
+    val c = track.clips.first { it.id == edit.clipId }
+    val at = edit.atTimelineUs.coerceIn(c.timelineStartUs + 1, c.timelineEndUs - 1)
+    if (at <= c.timelineStartUs || at >= c.timelineEndUs) return this
+
+    val (left, right) = if (c.isStill) {
+        val leftDur = at - c.timelineStartUs
+        val rightDur = c.timelineEndUs - at
+        c.copy(stillDurationUs = leftDur) to
+            c.copy(id = edit.newClipId, timelineStartUs = at, stillDurationUs = rightDur)
+    } else {
+        val s = if (c.speed > 0f) c.speed.toDouble() else 1.0
+        val srcAtT = c.sourceInUs + ((at - c.timelineStartUs) * s).toLong()
+        c.copy(sourceOutUs = srcAtT) to
+            c.copy(
+                id = edit.newClipId,
+                sourceInUs = srcAtT,
+                sourceOutUs = c.effectiveSourceOutUs,
+                timelineStartUs = at,
+            )
+    }
+    val newClips = track.clips.flatMap { if (it.id == c.id) listOf(left, right) else listOf(it) }
+    return replaceTrack(repackedVideo(track.copy(clips = newClips)))
+}
+
+private fun EditProject.applyDelete(edit: ProjectEdit.Delete): EditProject {
+    val track = trackOf(edit.clipId) ?: return this
+    val remaining = track.clips.filterNot { it.id == edit.clipId }
+    val updated = repackedVideo(track.copy(clips = remaining))
+    // Drop now-empty text tracks so the lane disappears; keep the main video track.
+    val cleaned = tracks.map { if (it.id == updated.id) updated else it }
+        .filterNot { it.kind == TrackKind.Text && it.clips.isEmpty() }
+    return copy(tracks = cleaned)
+}
+
+private fun EditProject.applyMove(edit: ProjectEdit.Move): EditProject {
+    val track = trackOf(edit.clipId) ?: return this
+    val moved = track.clips.first { it.id == edit.clipId }.copy(timelineStartUs = edit.toTimelineUs.coerceAtLeast(0L))
+    val others = track.clips.filterNot { it.id == edit.clipId }
+    val updated = track.copy(clips = others + moved)
+    return replaceTrack(repackedVideo(updated))
+}
+
+private fun EditProject.applyTrim(edit: ProjectEdit.Trim): EditProject {
+    val track = trackOf(edit.clipId) ?: return this
+    val c = track.clips.first { it.id == edit.clipId }
+    val updatedClip = if (c.isStill) {
+        val dur = (edit.newSourceOutUs - edit.newSourceInUs).coerceAtLeast(1L)
+        c.copy(stillDurationUs = dur)
+    } else {
+        val maxOut = if (c.sourceDurationUs > 0) c.sourceDurationUs else Long.MAX_VALUE
+        val inUs = edit.newSourceInUs.coerceIn(0L, maxOut - 1)
+        val outUs = edit.newSourceOutUs.coerceIn(inUs + 1, maxOut)
+        c.copy(sourceInUs = inUs, sourceOutUs = outUs)
+    }
+    val newClips = track.clips.map { if (it.id == c.id) updatedClip else it }
+    return replaceTrack(repackedVideo(track.copy(clips = newClips)))
+}
+
+private fun EditProject.applySetSpeed(edit: ProjectEdit.SetSpeed): EditProject {
+    val track = trackOf(edit.clipId) ?: return this
+    val speed = edit.speed.coerceIn(0.1f, 10f)
+    val newClips = track.clips.map {
+        if (it.id == edit.clipId) it.copy(speed = speed, pitchFollow = edit.pitchFollow) else it
+    }
+    return replaceTrack(repackedVideo(track.copy(clips = newClips)))
+}
+
+private fun EditProject.applyAddText(edit: ProjectEdit.AddText): EditProject {
+    val clip = edit.clip
+    val s = clip.timelineStartUs
+    val e = clip.timelineEndUs
+    val textTracks = tracks.filter { it.kind == TrackKind.Text }
+    // Find a text track where the new clip does not overlap any existing clip.
+    val host = textTracks.firstOrNull { t ->
+        t.clips.none { it.timelineStartUs < e && s < it.timelineEndUs }
+    }
+    return if (host != null) {
+        replaceTrack(host.copy(clips = host.clips + clip))
+    } else {
+        val newId = TEXT_TRACK_PREFIX + textTracks.size
+        copy(tracks = tracks + EditTrack(newId, TrackKind.Text, listOf(clip)))
+    }
+}

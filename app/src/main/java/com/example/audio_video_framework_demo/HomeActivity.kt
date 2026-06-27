@@ -26,5 +26,8 @@ class HomeActivity : AppCompatActivity() {
         findViewById<Button>(R.id.btn_home_editor).setOnClickListener {
             startActivity(Intent(this, EditorActivity::class.java))
         }
+        findViewById<Button>(R.id.btn_home_studio).setOnClickListener {
+            startActivity(Intent(this, com.example.audio_video_framework_demo.studio.StudioActivity::class.java))
+        }
     }
 }

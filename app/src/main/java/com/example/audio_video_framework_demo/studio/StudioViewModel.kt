@@ -1,0 +1,357 @@
+package com.example.audio_video_framework_demo.studio
+
+import android.app.Application
+import android.os.SystemClock
+import android.view.Surface
+import androidx.lifecycle.AndroidViewModel
+import com.example.audio_video_framework_demo.shared.AvfLog
+import androidx.lifecycle.viewModelScope
+import com.example.audio_video_framework_demo.studio.engine.TimelineEngine
+import com.example.audio_video_framework_demo.studio.model.EditClip
+import com.example.audio_video_framework_demo.studio.model.EditProject
+import com.example.audio_video_framework_demo.studio.model.ProjectEdit
+import com.example.audio_video_framework_demo.studio.model.apply
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
+
+/**
+ * Owns the host Timeline ([EditProject]) and drives the native [TimelineEngine]
+ * (ADR-0001). The UI sends [EditorIntent]s; project edits run the pure reducer,
+ * snapshot for undo, and schedule a debounced rebuild; transport/selection touch
+ * only [StudioUiState].
+ */
+class StudioViewModel(app: Application) : AndroidViewModel(app) {
+
+    private val engine = TimelineEngine()
+    private val _state = MutableStateFlow(StudioUiState())
+    val state: StateFlow<StudioUiState> = _state.asStateFlow()
+
+    private val undoStack = ArrayDeque<EditProject>()
+    private val redoStack = ArrayDeque<EditProject>()
+
+    private var rebuildJob: Job? = null
+    private var clipSeq = 0
+    private var textTrackPlaced = false
+
+    // [DEBUG-playhead] ignore poll positions briefly after a seek (stale reads).
+    @Volatile private var pollGuardUntilMs = 0L
+    private fun guardPoll() { pollGuardUntilMs = SystemClock.uptimeMillis() + 350L }
+
+    init {
+        engine.setWorkDir(app.cacheDir.absolutePath)
+        engine.setFont(loadFontOrNull(app))
+        engine.events = object : TimelineEngine.Events {
+            override fun onFirstFrame() {
+                val durMs = engine.durationMs()
+                AvfLog.info(TAG, "onFirstFrame durMs=$durMs playhead=${_state.value.playheadUs}")
+                _state.update {
+                    it.copy(
+                        isRebuilding = false,
+                        durationUs = if (durMs > 0) durMs * 1000 else it.project.durationUs,
+                    )
+                }
+            }
+            override fun onError(code: Int, message: String) {
+                _state.update { it.copy(isRebuilding = false, message = "错误($code): $message") }
+            }
+            override fun onEos() {
+                AvfLog.info(TAG, "onEos -> pin playhead=${_state.value.durationUs}")
+                _state.update { it.copy(isPlaying = false, playheadUs = it.durationUs) }
+            }
+            override fun onExportProgress(progress: Double) {
+                _state.update { it.copy(exportProgress = progress.toFloat()) }
+            }
+            override fun onExportDone(success: Boolean, message: String) {
+                _state.update { it.copy(exporting = false, message = if (success) "导出完成" else "导出失败: $message") }
+                // Export tears down the preview graph; rebuild to restore it.
+                viewModelScope.launch { rebuildNow() }
+            }
+        }
+        startPolling()
+    }
+
+    fun onSurfaceAvailable(surface: Surface) {
+        AvfLog.info(TAG, "onSurfaceAvailable")
+        engine.setSurface(surface)
+        // Debounced (not rebuildNow): if an import commit just scheduled a rebuild
+        // too, the two coalesce into ONE rebuild instead of one rebuild tearing
+        // down the other's freshly-prepared editor mid-preroll.
+        scheduleRebuild()
+    }
+
+    fun onSurfaceDestroyed() {
+        engine.setSurface(null)
+    }
+
+    fun dispatch(intent: EditorIntent) {
+        when (intent) {
+            is EditorIntent.Import -> onImport(intent.sources)
+            EditorIntent.SplitAtPlayhead -> onSplit()
+            EditorIntent.DeleteSelected -> onDelete()
+            EditorIntent.DuplicateSelected -> onDuplicate()
+            is EditorIntent.MoveSelected -> selected()?.let { commit(_state.value.project.apply(ProjectEdit.Move(it.id, intent.toTimelineUs))) }
+            is EditorIntent.TrimSelected -> selected()?.let { commit(_state.value.project.apply(ProjectEdit.Trim(it.id, intent.newSourceInUs, intent.newSourceOutUs))) }
+            is EditorIntent.SetSpeedSelected -> selected()?.let { commit(_state.value.project.apply(ProjectEdit.SetSpeed(it.id, intent.speed, intent.pitchFollow))) }
+            is EditorIntent.AddText -> onAddText(intent.text)
+            EditorIntent.Undo -> onUndo()
+            EditorIntent.Redo -> onRedo()
+
+            EditorIntent.PlayPause -> onPlayPause()
+            is EditorIntent.Seek -> onSeek(intent.toTimelineUs, intent.interactive)
+            is EditorIntent.StepFrames -> onStep(intent.frames)
+
+            is EditorIntent.Select -> _state.update { it.copy(selectedClipId = intent.clipId) }
+            is EditorIntent.SelectTool -> _state.update { it.copy(activeTool = intent.toolId) }
+            is EditorIntent.SetZoom -> _state.update { it.copy(pxPerSecond = intent.pxPerSecond.coerceIn(MIN_PPS, MAX_PPS)) }
+
+            EditorIntent.Export -> onExport()
+            EditorIntent.ConsumeMessage -> _state.update { it.copy(message = null) }
+        }
+    }
+
+    // --- project edits ---------------------------------------------------
+
+    private fun onImport(sources: List<ImportSource>) {
+        if (sources.isEmpty()) return
+        val clips = sources.map { s ->
+            EditClip(
+                id = nextClipId(),
+                sourceUri = s.path,
+                sourceInUs = 0L,
+                sourceOutUs = -1L,
+                sourceDurationUs = s.durationUs,
+            )
+        }
+        commit(_state.value.project.apply(ProjectEdit.Import(clips)))
+    }
+
+    private fun onSplit() {
+        val st = _state.value
+        val target = st.selectedClip?.takeIf { it.timelineStartUs < st.playheadUs && st.playheadUs < it.timelineEndUs }
+            ?: st.project.mainVideoTrack?.clips?.firstOrNull { it.timelineStartUs < st.playheadUs && st.playheadUs < it.timelineEndUs }
+        if (target == null) {
+            _state.update { it.copy(message = "把播放头移到片段中间再分割") }
+            return
+        }
+        commit(st.project.apply(ProjectEdit.Split(target.id, st.playheadUs, nextClipId())))
+    }
+
+    private fun onDelete() {
+        val sel = selected() ?: return
+        commit(_state.value.project.apply(ProjectEdit.Delete(sel.id)))
+        _state.update { it.copy(selectedClipId = null) }
+    }
+
+    private fun onDuplicate() {
+        val sel = selected() ?: return
+        val copy = sel.copy(id = nextClipId(), timelineStartUs = sel.timelineEndUs)
+        commit(_state.value.project.apply(ProjectEdit.Import(listOf(copy))))
+    }
+
+    private fun onAddText(text: String) {
+        val st = _state.value
+        val clip = EditClip(
+            id = nextClipId(),
+            sourceUri = "",
+            text = text,
+            stillDurationUs = DEFAULT_TEXT_US,
+            timelineStartUs = st.playheadUs,
+            textSizeFrac = 0.08f,
+            textFillRgba = 0xFFFFFFFFL,
+            dstY = 0.78f,
+            dstH = 0.18f,
+        )
+        textTrackPlaced = true
+        commit(st.project.apply(ProjectEdit.AddText(clip)))
+    }
+
+    private fun onUndo() {
+        if (undoStack.isEmpty()) return
+        redoStack.addLast(_state.value.project)
+        val prev = undoStack.removeLast()
+        setProject(prev)
+        scheduleRebuild()
+    }
+
+    private fun onRedo() {
+        if (redoStack.isEmpty()) return
+        undoStack.addLast(_state.value.project)
+        val next = redoStack.removeLast()
+        setProject(next)
+        scheduleRebuild()
+    }
+
+    private fun commit(newProject: EditProject) {
+        undoStack.addLast(_state.value.project)
+        if (undoStack.size > MAX_HISTORY) undoStack.removeFirst()
+        redoStack.clear()
+        setProject(newProject)
+        scheduleRebuild()
+    }
+
+    private fun setProject(p: EditProject) {
+        _state.update {
+            it.copy(
+                project = p,
+                durationUs = p.durationUs,
+                canUndo = undoStack.isNotEmpty(),
+                canRedo = redoStack.isNotEmpty(),
+                selectedClipId = it.selectedClipId?.takeIf { id -> p.findClip(id) != null },
+                playheadUs = it.playheadUs.coerceIn(0L, p.durationUs.coerceAtLeast(0L)),
+            )
+        }
+    }
+
+    // --- transport -------------------------------------------------------
+
+    private fun onPlayPause() {
+        if (!engine.isPrepared) return
+        val st = _state.value
+        if (st.isPlaying) {
+            engine.pause()
+            _state.update { it.copy(isPlaying = false) }
+            return
+        }
+        // 剪映 behaviour: pressing play after reaching the end restarts from 0.
+        // The native clock does NOT rewind on a post-EOS seek (tick_pts_ns stays
+        // at end), so a plain seek(0)+play() resumes from the end and re-hits EOS.
+        // Replay via the proven reset path: rebuild a fresh editor at 0, then play.
+        val atEnd = st.durationUs > 0 && st.playheadUs >= st.durationUs - END_EPSILON_US
+        AvfLog.info(TAG, "onPlayPause -> play atEnd=$atEnd playhead=${st.playheadUs} dur=${st.durationUs}")
+        if (atEnd) {
+            _state.update { it.copy(playheadUs = 0L) }
+            viewModelScope.launch {
+                rebuildNow()
+                engine.play()
+                _state.update { it.copy(isPlaying = true) }
+            }
+            return
+        }
+        engine.play()
+        _state.update { it.copy(isPlaying = true) }
+    }
+
+    private fun onSeek(toUs: Long, interactive: Boolean) {
+        val clamped = toUs.coerceIn(0L, _state.value.durationUs.coerceAtLeast(0L))
+        // 剪映 behaviour: scrubbing the timeline while playing pauses immediately.
+        if (interactive && _state.value.isPlaying) {
+            engine.pause()
+            _state.update { it.copy(isPlaying = false) }
+        }
+        _state.update { it.copy(playheadUs = clamped) }
+        if (!interactive) guardPoll()
+        engine.seekMs(clamped / 1000L, interactive)
+    }
+
+    private fun onStep(frames: Int) {
+        if (!engine.isPrepared) return
+        engine.step(frames)
+        val pos = engine.positionMs()
+        if (pos >= 0) _state.update { it.copy(playheadUs = pos * 1000L) }
+    }
+
+    // --- export ----------------------------------------------------------
+
+    private fun onExport() {
+        if (!engine.isPrepared || _state.value.exporting) return
+        engine.pause()
+        _state.update { it.copy(isPlaying = false, exporting = true, exportProgress = 0f) }
+        val dir = getApplication<Application>().getExternalFilesDir(null)
+        val out = File(dir, "studio-export-${System.currentTimeMillis()}.mp4")
+        val p = _state.value.project
+        val ok = engine.startExport(out.absolutePath, p.projectWidth, p.projectHeight, p.projectFps)
+        if (!ok) _state.update { it.copy(exporting = false, message = "导出启动失败") }
+    }
+
+    // --- rebuild plumbing ------------------------------------------------
+
+    private fun scheduleRebuild() {
+        rebuildJob?.cancel()
+        rebuildJob = viewModelScope.launch {
+            delay(REBUILD_DEBOUNCE_MS)
+            rebuildNow()
+        }
+    }
+
+    private suspend fun rebuildNow() {
+        if (!engine.hasSurface) return
+        val st = _state.value
+        if (st.project.isEmpty) {
+            engine.release()
+            return
+        }
+        _state.update { it.copy(isRebuilding = true) }
+        AvfLog.info(TAG, "rebuildNow start playhead=${st.playheadUs}")
+        guardPoll()
+        val ok = withContext(Dispatchers.Default) { engine.rebuild(st.project, st.playheadUs) }
+        AvfLog.info(TAG, "rebuildNow done ok=$ok")
+        // Clear the spinner as soon as the rebuild settles: prepare() has already
+        // presented the new editor's first frame to the surface by the time it
+        // returns ok, so there is no black-frame gap. We must NOT wait for the
+        // native onFirstFrame callback here — back-to-back rebuilds (e.g. surface
+        // + import commit) release the previous editor before its posted
+        // first-frame callback runs, so that callback can be lost and the spinner
+        // would hang forever. onFirstFrame still arrives later to refresh duration.
+        _state.update {
+            it.copy(
+                isRebuilding = false,
+                isPlaying = false,
+                message = if (ok) it.message else "预览重建失败",
+            )
+        }
+    }
+
+    private fun startPolling() {
+        viewModelScope.launch {
+            while (true) {
+                delay(POLL_MS)
+                if (!_state.value.isPlaying || !engine.isPrepared) continue
+                if (SystemClock.uptimeMillis() < pollGuardUntilMs) continue
+                val pos = engine.positionMs()
+                if (pos < 0) continue
+                val us = pos * 1000L
+                _state.update {
+                    if (us >= it.durationUs && it.durationUs > 0) {
+                        AvfLog.info(TAG, "poll reached end us=$us dur=${it.durationUs} -> pause")
+                        it.copy(playheadUs = it.durationUs, isPlaying = false)
+                    } else {
+                        it.copy(playheadUs = us)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun selected(): EditClip? = _state.value.selectedClip
+    private fun nextClipId(): String = "clip-${clipSeq++}"
+
+    override fun onCleared() {
+        engine.release()
+        super.onCleared()
+    }
+
+    private fun loadFontOrNull(app: Application): ByteArray? = try {
+        app.assets.open("fonts/Roboto-Regular.ttf").use { it.readBytes() }
+    } catch (_: Exception) {
+        null
+    }
+
+    companion object {
+        private const val REBUILD_DEBOUNCE_MS = 120L
+        private const val POLL_MS = 200L
+        private const val MAX_HISTORY = 50
+        private const val TAG = "DEBUG-playhead"
+        private const val DEFAULT_TEXT_US = 3_000_000L
+        private const val END_EPSILON_US = 200_000L
+        const val MIN_PPS = 20f
+        const val MAX_PPS = 320f
+    }
+}

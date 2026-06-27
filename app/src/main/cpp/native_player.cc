@@ -273,6 +273,29 @@ Java_com_example_audio_1video_1framework_1demo_NativePlayer_nativeInstallLogSink
     return install_file_sink(path) ? JNI_TRUE : JNI_FALSE;
 }
 
+// Bridge a host (Kotlin) log line into avf's Logger so UI logs land in the
+// SAME file/logcat sink as native logs (unified "看日志"). [level] is the
+// avf::LogLevel ordinal (0=Trace..4=Error). category is the caller's tag.
+JNIEXPORT void JNICALL
+Java_com_example_audio_1video_1framework_1demo_NativePlayer_nativeLog(
+        JNIEnv* env, jclass /*clazz*/, jint level, jstring jtag, jstring jmsg) {
+    avf::LogLevel lvl = avf::LogLevel::Info;
+    if (level >= static_cast<int>(avf::LogLevel::Trace) &&
+        level <= static_cast<int>(avf::LogLevel::Error)) {
+        lvl = static_cast<avf::LogLevel>(level);
+    }
+    const char* tagc = jtag ? env->GetStringUTFChars(jtag, nullptr) : nullptr;
+    const char* msgc = jmsg ? env->GetStringUTFChars(jmsg, nullptr) : nullptr;
+    // FileSink is async and LogRecord.category is a borrowed const char*. Bake
+    // the host tag INTO the (copied) message and use a string-literal category
+    // so nothing dangles after we release the JNI strings.
+    std::string msg = std::string("[") + (tagc ? tagc : "") + "] " +
+                      (msgc ? msgc : "");
+    avf::Logger::instance().log(lvl, "host", "ui", 0, "host", std::move(msg));
+    if (tagc) env->ReleaseStringUTFChars(jtag, tagc);
+    if (msgc) env->ReleaseStringUTFChars(jmsg, msgc);
+}
+
 JNI_FN(void, nativeDestroy)(JNIEnv* env, jobject, jlong handle) {
     auto* h = holder_of(handle);
     if (!h) return;

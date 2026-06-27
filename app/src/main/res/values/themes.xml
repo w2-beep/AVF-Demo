@@ -13,4 +13,10 @@
         <item name="android:statusBarColor">?attr/colorPrimaryVariant</item>
         <!-- Customize your theme here. -->
     </style>
+
+    <!-- Compose-hosted Studio editor: no XML ActionBar; Compose owns the chrome. -->
+    <style name="Theme.AudioVideoFrameworkDemo.Studio" parent="Theme.MaterialComponents.NoActionBar">
+        <item name="android:statusBarColor">#0E0E10</item>
+        <item name="android:windowBackground">#0E0E10</item>
+    </style>
 </resources>

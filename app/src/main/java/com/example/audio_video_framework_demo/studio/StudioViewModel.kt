@@ -230,6 +230,9 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
             _state.update { it.copy(playheadUs = 0L) }
             viewModelScope.launch {
                 rebuildNow()
+                // A warm reconcile preserves the native playhead (the end), so
+                // force the cursor back to 0 for replay before resuming.
+                engine.seekMs(0L, interactive = false)
                 engine.play()
                 _state.update { it.copy(isPlaying = true) }
             }
@@ -291,7 +294,10 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
         _state.update { it.copy(isRebuilding = true) }
         AvfLog.info(TAG, "rebuildNow start playhead=${st.playheadUs}")
         guardPoll()
-        val ok = withContext(Dispatchers.Default) { engine.rebuild(st.project, st.playheadUs) }
+        // Timeline Reconcile (ADR-0002 demo): warm-apply the committed edit in
+        // place when an editor is live (keeps surface / EGL / playhead), falling
+        // back to a full release+rebuild for cold start / empty / failure.
+        val ok = withContext(Dispatchers.Default) { engine.reconcile(st.project, st.playheadUs) }
         AvfLog.info(TAG, "rebuildNow done ok=$ok")
         // Clear the spinner as soon as the rebuild settles: prepare() has already
         // presented the new editor's first frame to the surface by the time it

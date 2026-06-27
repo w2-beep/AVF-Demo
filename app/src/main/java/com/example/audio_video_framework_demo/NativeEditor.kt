@@ -152,10 +152,14 @@ class NativeEditor {
         // reversed rendition; [materializeReversals] must run (and finish) before
         // [prepare]. Ignored for a Freeze clip.
         reversed: Boolean = false,
+        // Clip Identity (CONTEXT "Clip Identity", ADR-0002 demo): host-assigned
+        // stable id so a Timeline Reconcile can reuse this clip's open source
+        // across edits. Empty (default) = the legacy anonymous add path.
+        id: String = "",
     ): Boolean {
         check(handle != 0L) { "editor already released" }
         return nativeAddClipFull(
-            handle, sourceUri, effects.toTypedArray(),
+            handle, id, sourceUri, effects.toTypedArray(),
             sourceInUs, sourceOutUs, timelineStartUs,
             trackId, gain, opacity,
             dstX, dstY, dstW, dstH, speed, pitchFollow,
@@ -194,10 +198,12 @@ class NativeEditor {
         dstW: Float = 1.0f,
         dstH: Float = 1.0f,
         style: TextStyle? = null,
+        // Clip Identity (CONTEXT "Clip Identity", ADR-0002 demo): see [addClip].
+        id: String = "",
     ): Boolean {
         check(handle != 0L) { "editor already released" }
         return nativeAddTextClip(
-            handle, content, trackId, timelineStartUs, durationUs,
+            handle, id, content, trackId, timelineStartUs, durationUs,
             size, fillRgba, dstX, dstY, dstW, dstH, style,
         )
     }
@@ -284,6 +290,26 @@ class NativeEditor {
     fun play():  Boolean = nativePlay(handle)
     fun pause(): Boolean = nativePause(handle)
     fun step(frames: Int): Boolean = nativeStep(handle, frames)
+
+    // --- Timeline Reconcile (ADR-0002 demo) -------------------------------
+    // Apply an edit to an already-[prepare]d editor IN PLACE, keeping the
+    // surface / worker / EGL / playhead, instead of releasing + recreating the
+    // whole editor. Declarative: clearClips(), re-add the WHOLE desired clip set
+    // with stable Clip Identities (the `id` arg on [addClip]/[addTextClip]),
+    // then reconcile(). reconcile() lands paused on the prior playhead and
+    // returns false on a malformed timeline (the host then falls back to a full
+    // rebuild). Both no-op (false) on a released handle.
+
+    /** Drop the authored timeline (clips/tracks/spans/transitions); preview keeps running until [reconcile]. */
+    fun clearClips(): Boolean = handle != 0L && nativeClearClips(handle)
+
+    /**
+     * Warm-apply the current clip set to the prepared editor in place (ADR-0002
+     * demo), landing paused on [playheadUs] — the host's authoritative cursor.
+     * Pass a negative value to let the engine keep its own last-applied position.
+     */
+    fun reconcile(playheadUs: Long = -1L): Boolean =
+        handle != 0L && nativeReconcile(handle, if (playheadUs < 0) -1L else playheadUs / 1000L)
 
     /** Composition rate (project fps) for preview playback (ADR-0011); default 30. */
     fun setProjectFps(fps: Int): Boolean = nativeSetProjectFps(handle, fps)
@@ -413,7 +439,7 @@ class NativeEditor {
     ): Boolean
     @Suppress("LongParameterList")
     private external fun nativeAddClipFull(
-        handle: Long, sourceUri: String, effects: Array<EffectInstance>,
+        handle: Long, id: String, sourceUri: String, effects: Array<EffectInstance>,
         sourceInUs: Long, sourceOutUs: Long, timelineStartUs: Long,
         trackId: String, gain: Float, opacity: Float,
         dstX: Float, dstY: Float, dstW: Float, dstH: Float,
@@ -423,7 +449,7 @@ class NativeEditor {
     private external fun nativeSetDefaultFont(handle: Long, bytes: ByteArray): Boolean
     @Suppress("LongParameterList")
     private external fun nativeAddTextClip(
-        handle: Long, content: String, trackId: String,
+        handle: Long, id: String, content: String, trackId: String,
         timelineStartUs: Long, durationUs: Long,
         size: Float, fillRgba: Long,
         dstX: Float, dstY: Float, dstW: Float, dstH: Float,
@@ -444,6 +470,8 @@ class NativeEditor {
     private external fun nativePlay(handle: Long): Boolean
     private external fun nativePause(handle: Long): Boolean
     private external fun nativeStep(handle: Long, frames: Int): Boolean
+    private external fun nativeClearClips(handle: Long): Boolean
+    private external fun nativeReconcile(handle: Long, playheadMs: Long): Boolean
     private external fun nativeSetProjectFps(handle: Long, fps: Int): Boolean
     private external fun nativeDurationMs(handle: Long): Long
     private external fun nativePositionMs(handle: Long): Long

@@ -641,6 +641,7 @@ JNI_FN(jboolean, nativeStageTextAnimStaggerStep)(JNIEnv*, jobject, jlong handle,
 }
 
 JNI_FN(jboolean, nativeAddClipFull)(JNIEnv* env, jobject, jlong handle,
+                                    jstring jid,
                                     jstring juri, jobjectArray jeffects,
                                     jlong sourceInUs, jlong sourceOutUs,
                                     jlong timelineStartUs,
@@ -658,6 +659,13 @@ JNI_FN(jboolean, nativeAddClipFull)(JNIEnv* env, jobject, jlong handle,
     std::string uri = c ? c : "";
     env->ReleaseStringUTFChars(juri, c);
 
+    std::string clip_id;
+    if (jid) {
+        const char* ic = env->GetStringUTFChars(jid, nullptr);
+        clip_id = ic ? ic : "";
+        env->ReleaseStringUTFChars(jid, ic);
+    }
+
     std::string track_id;
     if (jtrackId) {
         const char* tc = env->GetStringUTFChars(jtrackId, nullptr);
@@ -666,6 +674,7 @@ JNI_FN(jboolean, nativeAddClipFull)(JNIEnv* env, jobject, jlong handle,
     }
 
     avf::ClipDescriptor clip;
+    clip.id             = std::move(clip_id);   // Clip Identity (ADR-0002 demo)
     clip.track_id       = std::move(track_id);
     clip.source_uri     = std::move(uri);
     consume_staged_keyframes(h, clip);
@@ -727,6 +736,7 @@ JNI_FN(jboolean, nativeSetDefaultFont)(JNIEnv* env, jobject, jlong handle,
 // the canvas HEIGHT; `fillRgba` is 0xRRGGBBAA (passed as a long to carry the top
 // bit). dst_{x,y,w,h} place the text box on the canvas ({0,0,1,1} = full).
 JNI_FN(jboolean, nativeAddTextClip)(JNIEnv* env, jobject, jlong handle,
+                                    jstring jid,
                                     jstring jcontent, jstring jtrackId,
                                     jlong timelineStartUs, jlong durationUs,
                                     jfloat jsize, jlong jfillRgba,
@@ -741,6 +751,13 @@ JNI_FN(jboolean, nativeAddTextClip)(JNIEnv* env, jobject, jlong handle,
     env->ReleaseStringUTFChars(jcontent, cc);
     if (content.empty()) return JNI_FALSE;
 
+    std::string clip_id;
+    if (jid) {
+        const char* ic = env->GetStringUTFChars(jid, nullptr);
+        clip_id = ic ? ic : "";
+        env->ReleaseStringUTFChars(jid, ic);
+    }
+
     std::string track_id;
     if (jtrackId) {
         const char* tc = env->GetStringUTFChars(jtrackId, nullptr);
@@ -749,6 +766,7 @@ JNI_FN(jboolean, nativeAddTextClip)(JNIEnv* env, jobject, jlong handle,
     }
 
     avf::ClipDescriptor clip;
+    clip.id             = std::move(clip_id);   // Clip Identity (ADR-0002 demo)
     clip.track_id       = std::move(track_id);
     clip.timeline_start = avf::ClockTime::from_microseconds(
         timelineStartUs < 0 ? 0 : timelineStartUs);
@@ -885,7 +903,32 @@ JNI_FN(jboolean, name)(JNIEnv*, jobject, jlong handle) {                   \
 // Unified timeline API (ADR-0004): {prepare, play, pause, seek, step}.
 SIMPLE_CTRL(nativePlay,  play)
 SIMPLE_CTRL(nativePause, pause)
+// Timeline Reconcile (ADR-0002 demo): clear_clips() drops the authored timeline
+// so the host can re-add the whole desired set with stable Clip Identities;
+// reconcile() then warm-applies it in place (no Editor teardown / surface
+// re-handshake), landing paused on the prior playhead.
+SIMPLE_CTRL(nativeClearClips, clear_clips)
 #undef SIMPLE_CTRL
+
+// reconcile() lands paused on the HOST's authoritative playhead (negative ms =
+// none → engine keeps its own last-applied cursor). The host cursor can sit
+// ahead of the engine's last presented frame after an interactive scrub, so it
+// must drive the landing — otherwise the preview jumps backwards onto a stale
+// clip (e.g. a text overlay that ended before the real cursor).
+JNI_FN(jboolean, nativeReconcile)(JNIEnv*, jobject, jlong handle,
+                                  jlong playhead_ms) {
+    auto* h = holder_of(handle);
+    if (!h) return JNI_FALSE;
+    avf::ClockTime playhead = playhead_ms < 0
+                                  ? avf::kClockTimeNone
+                                  : avf::ClockTime::from_milliseconds(playhead_ms);
+    auto r = h->editor->reconcile(playhead);
+    if (!r) {
+        LOGW("reconcile failed: %s", r.error().message().c_str());
+        return JNI_FALSE;
+    }
+    return JNI_TRUE;
+}
 
 // Frame-step while paused (issue 0007): step(+n) forward, step(-n) backward.
 JNI_FN(jboolean, nativeStep)(JNIEnv*, jobject, jlong handle, jint frames) {

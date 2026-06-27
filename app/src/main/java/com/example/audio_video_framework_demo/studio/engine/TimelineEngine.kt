@@ -77,18 +77,47 @@ class TimelineEngine {
         fontBytes?.let { e.setDefaultFont(it) }
         e.setProjectFps(project.projectFps)
 
-        // Add Video tracks first (lower z), then Text tracks (on top). Editor
-        // auto-declares a Video track on first clip; text clips ride video tracks.
-        val ordered = project.tracks.sortedBy { if (it.kind == TrackKind.Video) 0 else 1 }
-        for (track in ordered) {
-            for (clip in track.sortedClips) {
-                if (!addClip(e, track.id, clip)) { e.release(); return false }
-            }
-        }
+        if (!addAll(e, project)) { e.release(); return false }
 
         if (!e.prepare()) { e.release(); return false }
         editor = e
         if (playheadUs > 0) e.seek(playheadUs / 1000L, interactive = false)
+        return true
+    }
+
+    /**
+     * Timeline Reconcile (ADR-0002 demo): apply [project] to the live editor IN
+     * PLACE — clear the authored timeline, re-add the whole desired clip set with
+     * stable Clip Identities, then [NativeEditor.reconcile] (warm-rebuilds the
+     * Compositor + Mixer on the worker, keeping surface / EGL / playhead). Far
+     * cheaper than [rebuild]'s release + recreate. Falls back to a full [rebuild]
+     * for a cold start (no editor yet), an empty timeline, or any native failure,
+     * so the caller always lands in a correct state. Call off the main thread.
+     */
+    @Synchronized
+    fun reconcile(project: EditProject, playheadUs: Long): Boolean {
+        val e = editor ?: return rebuild(project, playheadUs)  // cold start
+        // The warm path needs a non-empty timeline (native rejects an empty
+        // reconcile); an empty project means the user deleted everything, which
+        // the cold rebuild path handles (it returns false on an empty project).
+        if (project.isEmpty) return rebuild(project, playheadUs)
+
+        if (!e.clearClips() || !addAll(e, project) || !e.reconcile(playheadUs)) {
+            // Half-applied or unsupported edit — start clean from a full rebuild.
+            return rebuild(project, playheadUs)
+        }
+        return true
+    }
+
+    // Add every track's clips in z-order (Video below Text). The editor auto-
+    // declares a Video track on first clip; text clips ride video tracks.
+    private fun addAll(e: NativeEditor, project: EditProject): Boolean {
+        val ordered = project.tracks.sortedBy { if (it.kind == TrackKind.Video) 0 else 1 }
+        for (track in ordered) {
+            for (clip in track.sortedClips) {
+                if (!addClip(e, track.id, clip)) return false
+            }
+        }
         return true
     }
 
@@ -102,6 +131,7 @@ class TimelineEngine {
             fillRgba = c.textFillRgba,
             dstX = c.dstX, dstY = c.dstY, dstW = c.dstW, dstH = c.dstH,
             style = c.textStyle,
+            id = c.id,
         )
         else -> e.addClip(
             sourceUri = c.sourceUri,
@@ -117,6 +147,7 @@ class TimelineEngine {
             pitchFollow = c.pitchFollow,
             freezeDurationUs = if (c.isFreeze) c.stillDurationUs else -1L,
             reversed = c.reversed,
+            id = c.id,
         )
     }
 

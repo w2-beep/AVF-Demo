@@ -76,12 +76,15 @@ every unchanged clip's open source. Rebuild stays as the cold **fallback**.
    opening a *new* clip's decoder; an open failure degrades that one clip to
    black + `onError`, the rest of the edit still lands.
 
-5. **Audio: re-anchor re-stage in v1 (seamless audio is a later optimisation).**
-   A reconcile reuses the existing `audio_dirty` re-anchor path: the audio
-   worker re-stages from the current playhead (a light internal seek, ~tens of
-   ms). Video is flash-free; audio takes one brief re-stage. **Recorded
-   requirement: audio must eventually be seamless too** — that needs per-clip
-   reuse in the Mixer and is explicitly deferred.
+5. **Audio: seamless per-clip reuse (was: v1 re-stage).** UPDATE: implemented.
+   `Mixer::reconcile` + `AudioTrack::reconcile` mirror the video chain — each
+   AudioTrack re-adopts its active `AudioTrackSource` by Clip Identity and keeps
+   it open across the swap (no `avformat_open_input` → no audible gap); only an
+   added clip opens an audio decoder, lazily. The Mixer is kept alive across the
+   worker restart (`stop_workers_keep_compositor` no longer drops it; only
+   `stop_workers_keep_graph` does). The post-reconcile committed seek re-anchors
+   each track via `Mixer::get_block_at` (a cheap demux seek on the kept source).
+   The old `audio_dirty` re-stage remains the path for the warm-rebuild fallback.
 
 6. **Structural edits apply paused (E1).** A structural edit while playing
    auto-pauses, then reconciles and re-presents the edited frame at the current
@@ -113,8 +116,8 @@ every unchanged clip's open source. Rebuild stays as the cold **fallback**.
   reuse/open/close + a live Compositor/Mixer clip-set swap) vs ADR-0001's
   "rebuild everything". The Compositor must support a post-`start_pumps` clip-set
   update and an empty (all-black) timeline.
-- Audio is flash-free-pending: v1 re-stages audio on every reconcile; seamless
-  audio is a tracked follow-up (per-clip Mixer reuse).
+- Audio is seamless: the Mixer reconciles by Clip Identity in lock-step with the
+  Compositor, keeping audio decoders open (no re-stage on the in-place path).
 - Rebuild is retained as the fallback: any reconcile failure, or a change a
   reconcile can't yet absorb (project resolution/fps, Reverse materialize, clip
   types not yet migrated), falls back to the proven full Rebuild. New vs old can
@@ -146,28 +149,35 @@ entry point; it tries the cheapest applicable one and degrades to the next:
   or GL-context churn, but decoders are reopened. This is the universal fallback
   for any edit (always correct).
 
-- **Option B — in-place decoder reuse (landed, slice 1: pure re-parameterisation).**
-  When the desired timeline is a *pure re-parameterisation* of the live set —
-  same tracks, same Clip Identities per track (possibly reordered), only
-  trim / `timeline_start` / Speed / opacity / Layout / effects / text changed,
-  with **no** clip added, removed, or source-replaced — the live pumps are
-  re-parameterised in place and **no decoder is reopened**. The gate is the pure
-  core function `reconcile_plan_is_pure_reparam(compute_reconcile_plan(...))`,
-  evaluated per track (host-tested).
+- **Option B — in-place decoder reuse (landed: reparam + add + delete, video & audio).**
+  When the desired timeline keeps every existing clip's source (trim / move /
+  Speed / opacity / Layout / effects / text / reorder), and/or **adds** a clip
+  (duplicate / split) and/or **removes** a clip (delete), the live pumps are
+  re-parameterised in place and **no existing decoder is reopened**; only an
+  added clip opens one (lazily). The gate is two pure core functions, evaluated
+  per track (host-tested): `reconcile_plan_keeps_all_current` (additive: keep
+  all, opens allowed) OR `reconcile_plan_is_reparam_or_delete` (no opens, closes
+  allowed). An edit that BOTH opens and closes (source/Reverse replace, or
+  delete+add in one commit) satisfies neither → Option A.
 
   The chain (all on the right thread, no new locks in the hot path):
   `Editor::reconcile` (diff `live_clips_` vs desired) →
-  `stop_workers_keep_compositor` (quiesce the consumer + audio worker, keep the
-  Compositor + its decode pumps alive) → `Compositor::reconcile` (validate every
-  track is pure-reparam, then post per-pump) → `VideoTrackPump::reconcile` (a
-  synchronous command on the pump thread, like `seek`/`prewarm`) →
-  `VideoTrack::reconcile` (rebuild the clip set + `PlacedClipMap`s, re-adopt the
-  live active source **by Clip Identity**, drop the prefetched/warm sources,
-  refresh the Scrub Cache). Audio re-stages via `start_workers` (re-anchored;
-  seamless per-clip Mixer reuse remains the tracked follow-up). Any failure or
-  ineligibility falls back to Option A.
+  `stop_workers_keep_compositor` (quiesce the consumer + audio worker, **keep**
+  the Compositor + Mixer + their decoders alive) → `Compositor::reconcile` +
+  `Mixer::reconcile` (validate every track, then post per-track) →
+  `VideoTrackPump::reconcile` / `AudioTrack::reconcile` (rebuild the clip set +
+  `PlacedClipMap`s, re-adopt the live active source **by Clip Identity**, drop
+  prefetched/warm sources) → `start_workers` restarts both workers over the kept
+  graph. The post-reconcile committed seek re-anchors video (pump) and audio
+  (`Mixer::get_block_at`, a cheap demux seek on the kept source).
 
-  Out of scope for slice 1 (force Option A): add / delete / split (open or close
-  a source), source/Reverse replace, track add/remove or restack, project
-  resolution/fps changes. Transitions/Effect-Track spans are not refreshed by the
-  in-place path (per-clip effects on `TrackClip` ARE).
+  Critical lifecycle fix: `timeline_loop` no longer unconditionally closes
+  `tl_comp` on exit — a `tl_keep_comp` flag keeps the Compositor + pumps alive
+  across the worker restart, and the relaunched worker skips `open`/`start_pumps`
+  when `pumps_active()`. Before this, quiescing the consumer closed the very
+  decoders the in-place path meant to keep, so Option B always fell back.
+
+  Falls back to Option A: deleting the on-screen (active) clip (active source
+  vanishes), source/Reverse replace, delete+add in one commit, track add/remove
+  or restack, project resolution/fps. Transitions/Effect-Track spans are not
+  refreshed by the in-place path (per-clip effects on `TrackClip` ARE).

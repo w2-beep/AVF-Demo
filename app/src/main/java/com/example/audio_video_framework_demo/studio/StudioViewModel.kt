@@ -41,7 +41,7 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
     private var clipSeq = 0
     private var textTrackPlaced = false
 
-    // [DEBUG-playhead] ignore poll positions briefly after a seek (stale reads).
+    // Ignore poll positions briefly after a seek (stale reads).
     @Volatile private var pollGuardUntilMs = 0L
     private fun guardPoll() { pollGuardUntilMs = SystemClock.uptimeMillis() + 350L }
 
@@ -64,6 +64,12 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
             }
             override fun onEos() {
                 AvfLog.info(TAG, "onEos -> pin playhead=${_state.value.durationUs}")
+                // 剪映 behaviour: reaching the end pauses. We must pause the NATIVE
+                // editor too, not just flip the UI flag — otherwise tl_playing stays
+                // true and the next (paused-looking) scrub takes seek()'s playing
+                // branch, re-anchoring audio and resuming playback (sound keeps
+                // playing while the user believes they're paused).
+                engine.pause()
                 _state.update { it.copy(isPlaying = false, playheadUs = it.durationUs) }
             }
             override fun onExportProgress(progress: Double) {
@@ -324,13 +330,15 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
                 val pos = engine.positionMs()
                 if (pos < 0) continue
                 val us = pos * 1000L
-                _state.update {
-                    if (us >= it.durationUs && it.durationUs > 0) {
-                        AvfLog.info(TAG, "poll reached end us=$us dur=${it.durationUs} -> pause")
-                        it.copy(playheadUs = it.durationUs, isPlaying = false)
-                    } else {
-                        it.copy(playheadUs = us)
-                    }
+                val st = _state.value
+                if (us >= st.durationUs && st.durationUs > 0) {
+                    AvfLog.info(TAG, "poll reached end us=$us dur=${st.durationUs} -> pause")
+                    // Pause native too (see onEos): keep tl_playing in sync so a
+                    // later scrub-back doesn't silently resume playback/audio.
+                    engine.pause()
+                    _state.update { it.copy(playheadUs = it.durationUs, isPlaying = false) }
+                } else {
+                    _state.update { it.copy(playheadUs = us) }
                 }
             }
         }
@@ -354,7 +362,7 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
         private const val REBUILD_DEBOUNCE_MS = 120L
         private const val POLL_MS = 200L
         private const val MAX_HISTORY = 50
-        private const val TAG = "DEBUG-playhead"
+        private const val TAG = "StudioVM"
         private const val DEFAULT_TEXT_US = 3_000_000L
         private const val END_EPSILON_US = 200_000L
         const val MIN_PPS = 20f

@@ -51,6 +51,8 @@ sealed interface EditorIntent {
     // --- project edits (commit -> rebuild) ---
     data class Import(val sources: List<ImportSource>) : EditorIntent
     object SplitAtPlayhead : EditorIntent
+    /** Freeze (定格): insert a still of the frame under the playhead into the clip. */
+    object FreezeAtPlayhead : EditorIntent
     object DeleteSelected : EditorIntent
     object DuplicateSelected : EditorIntent
     data class MoveSelected(val toTimelineUs: Long) : EditorIntent

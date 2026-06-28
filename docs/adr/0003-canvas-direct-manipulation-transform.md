@@ -27,4 +27,6 @@
 - transform 成为**唯一绕过"不可变 EditProject → rebuild"主管线**的编辑动作(其余编辑都走 ADR-0001/0002)。代价是 native 活动 clip 的标量与 `EditClip` 之间多了一段短暂的"领先"窗口(拖动中 native 已变、project 未变),靠手势结束时的一次提交对齐;两者最终值必须一致,否则下次 rebuild 会回弹。
 - `setClipTransform` 在 JNI 线程改、worker 线程读,需要线程安全(锁或命令投递)。
 - Phase 1 只接视频 clip 与"静态" transform(不含关键帧动画);通路按 id 通用,文字/画中画、角点四向手柄、关键帧动画后续接入几乎零成本。
+- **Phase 2 接入 Text Clip 与 Freeze**:`setClipTransform` 按 id 通用,Text Clip / Freeze 在 native 同样是带 transform 标量的活动 clip,实时通路零改动直接复用。差异只在**选框几何**:Video/Freeze 有源像素宽高,选框按 aspect-fit 矩形;Text Clip 无源像素,选框退化为按渲染文字纹理的 dst 矩形(`fittedRect` 在 `sourceWidth/Height<=0` 时回落到整 dst 矩形)。Freeze(定格)纯 host 拼装(`before|freeze|after`,后端 `freezeDurationUs` 已具备),不需新后端。
+- **Image Clip(图片文件导入)是独立后端切片,不在本 ADR**:当前 `thirdparty/ffmpeg` 构建未编入 `image2` demuxer 且无 `png/webp` decoder,裸图片文件打不开;需独立引入 stb_image(或重编 ffmpeg)新增 Image Pass,单独立项。
 - **选中即定位到该 clip 的可见帧,必须按合成帧网格对齐**:host 时间线是微秒,但 native seek 经过两层向下取整(`seekMs` 微秒→毫秒,worker 再把目标 `snap_to_grid` 到 `k·frameUs` 合成帧)。分割点落在两个网格帧之间时,直接 seek 到 `clip.start` 会被取整回**前一个 clip** 的网格帧,导致 active clip 选错——画面内容像是切了,但用的是上一个 clip 的 transform("内容变了位置没变")。因此 `onSelect` 的自动 seek 用 native 实际会合成的网格帧判断是否需要 seek,并把目标定到**第一个 ≥ `clip.start` 的合成帧 + 半帧**,保证两层取整后仍落在该 clip 区间内。

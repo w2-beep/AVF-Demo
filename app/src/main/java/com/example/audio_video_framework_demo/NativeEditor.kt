@@ -208,6 +208,30 @@ class NativeEditor {
     }
 
     /**
+     * The rendered pixel size of a Text Clip's picture (ADR-0003 demo Phase 2):
+     * the ink-expanded Text Pass output texture for [content] + [style] at [size]
+     * (canvas-height fraction) on a [canvasWidth]×[canvasHeight] canvas. The host
+     * uses it to size the canvas selection box so it hugs the text. Returns the
+     * (width, height) in px, or null if no font is registered / the layout is
+     * empty. Requires a font set via [setDefaultFont].
+     */
+    fun measureText(
+        content: String,
+        size: Float,
+        canvasWidth: Int,
+        canvasHeight: Int,
+        style: TextStyle? = null,
+    ): Pair<Int, Int>? {
+        check(handle != 0L) { "editor already released" }
+        val packed = nativeMeasureText(handle, content, size, style, canvasWidth, canvasHeight)
+        if (packed < 0L) return null
+        val w = (packed ushr 32).toInt()
+        val h = (packed and 0xFFFFFFFFL).toInt()
+        if (w <= 0 || h <= 0) return null
+        return w to h
+    }
+
+    /**
      * Add a Text Clip (ADR-0036): a silent still clip whose picture is rasterized
      * styled text (a Text Pass), occupying [durationUs] on the video track named
      * [trackId]. No source media. [content] is UTF-8; [size] is the type size as
@@ -230,11 +254,18 @@ class NativeEditor {
         style: TextStyle? = null,
         // Clip Identity (CONTEXT "Clip Identity", ADR-0002 demo): see [addClip].
         id: String = "",
+        // Static Layout transform (剪映 基础变换, ADR-0003 demo Phase 2): persisted
+        // so a canvas-manipulated Text Clip keeps its transform across rebuild.
+        scale: Float = 1.0f,
+        translateX: Float = 0.0f,
+        translateY: Float = 0.0f,
+        rotationDeg: Float = 0.0f,
     ): Boolean {
         check(handle != 0L) { "editor already released" }
         return nativeAddTextClip(
             handle, id, content, trackId, timelineStartUs, durationUs,
             size, fillRgba, dstX, dstY, dstW, dstH, style,
+            scale, translateX, translateY, rotationDeg,
         )
     }
 
@@ -482,6 +513,10 @@ class NativeEditor {
         scale: Float, translateX: Float, translateY: Float, rotationDeg: Float,
     ): Boolean
     private external fun nativeSetDefaultFont(handle: Long, bytes: ByteArray): Boolean
+    private external fun nativeMeasureText(
+        handle: Long, content: String, size: Float, style: TextStyle?,
+        canvasWidth: Int, canvasHeight: Int,
+    ): Long
     @Suppress("LongParameterList")
     private external fun nativeAddTextClip(
         handle: Long, id: String, content: String, trackId: String,
@@ -489,6 +524,7 @@ class NativeEditor {
         size: Float, fillRgba: Long,
         dstX: Float, dstY: Float, dstW: Float, dstH: Float,
         style: TextStyle?,
+        scale: Float, translateX: Float, translateY: Float, rotationDeg: Float,
     ): Boolean
     private external fun nativeAddEffectSpan(
         handle: Long, trackId: String, effect: EffectInstance,

@@ -132,6 +132,10 @@ class TimelineEngine {
             dstX = c.dstX, dstY = c.dstY, dstW = c.dstW, dstH = c.dstH,
             style = c.textStyle,
             id = c.id,
+            scale = c.scale,
+            translateX = c.translateX,
+            translateY = c.translateY,
+            rotationDeg = c.rotationDeg,
         )
         else -> e.addClip(
             sourceUri = c.sourceUri,
@@ -168,6 +172,21 @@ class TimelineEngine {
         translateY: Float,
         rotationDeg: Float,
     ): Boolean = editor?.setClipTransform(id, scale, translateX, translateY, rotationDeg) ?: false
+
+    /**
+     * Measure a Text Clip's rendered picture size in px (ADR-0003 demo Phase 2):
+     * the source dimensions the canvas selection box needs to hug the text.
+     * Returns null if the editor isn't built or no font is registered.
+     */
+    @Synchronized
+    fun measureText(
+        content: String,
+        sizeFrac: Float,
+        canvasWidth: Int,
+        canvasHeight: Int,
+        style: com.example.audio_video_framework_demo.TextStyle? = null,
+    ): Pair<Int, Int>? =
+        editor?.measureText(content, sizeFrac, canvasWidth, canvasHeight, style)
 
     @Synchronized fun play(): Boolean = editor?.play() ?: false
     @Synchronized fun pause(): Boolean = editor?.pause() ?: false

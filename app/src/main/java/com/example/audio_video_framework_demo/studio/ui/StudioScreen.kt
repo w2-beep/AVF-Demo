@@ -22,6 +22,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Redo
 import androidx.compose.material.icons.automirrored.filled.Undo
+import androidx.compose.material.icons.filled.AcUnit
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.ContentCut
@@ -118,10 +119,12 @@ fun StudioScreen(
                                 onSurfaceDestroyed = onSurfaceDestroyed,
                             )
                             // 剪映 canvas direct manipulation (ADR-0003): show the
-                            // transform box when a (non-text) clip is selected and
-                            // visible at the playhead.
+                            // transform box when ANY clip (video / freeze / text)
+                            // is selected and visible at the playhead. Text Clips
+                            // carry their measured source dims so the box hugs the
+                            // rendered text (Phase 2).
                             val sel = state.selectedClip
-                            if (sel != null && !sel.isText &&
+                            if (sel != null &&
                                 state.playheadUs >= sel.timelineStartUs &&
                                 state.playheadUs < sel.timelineEndUs
                             ) {
@@ -319,6 +322,7 @@ private fun EditPanel(state: StudioUiState, onIntent: (EditorIntent) -> Unit) {
     PanelContainer {
         Row(horizontalArrangement = Arrangement.SpaceEvenly, modifier = Modifier.fillMaxWidth()) {
             PanelAction(Icons.Filled.ContentCut, "分割") { onIntent(EditorIntent.SplitAtPlayhead) }
+            PanelAction(Icons.Filled.AcUnit, "定格") { onIntent(EditorIntent.FreezeAtPlayhead) }
             PanelAction(Icons.Filled.Delete, "删除", enabled = state.selectedClipId != null) { onIntent(EditorIntent.DeleteSelected) }
             PanelAction(Icons.Filled.ContentCopy, "复制", enabled = state.selectedClipId != null) { onIntent(EditorIntent.DuplicateSelected) }
         }

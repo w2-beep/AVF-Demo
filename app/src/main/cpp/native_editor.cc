@@ -776,7 +776,9 @@ JNI_FN(jboolean, nativeAddTextClip)(JNIEnv* env, jobject, jlong handle,
                                     jfloat jsize, jlong jfillRgba,
                                     jfloat jdstX, jfloat jdstY,
                                     jfloat jdstW, jfloat jdstH,
-                                    jobject jstyle) {
+                                    jobject jstyle,
+                                    jfloat jscale, jfloat jtranslateX,
+                                    jfloat jtranslateY, jfloat jrotationDeg) {
     auto* h = holder_of(handle);
     if (!h || !jcontent) return JNI_FALSE;
 
@@ -815,6 +817,14 @@ JNI_FN(jboolean, nativeAddTextClip)(JNIEnv* env, jobject, jlong handle,
     clip.dst_rect.y     = jdstY;
     clip.dst_rect.w     = jdstW;
     clip.dst_rect.h     = jdstH;
+    // Static Layout transform (剪映 基础变换, ADR-0003 demo Phase 2): a Text Clip
+    // is canvas-manipulated like any other clip, so its scalars must persist
+    // across rebuild/reconcile or the box would snap back to identity. The live
+    // set_clip_transform fast-path mutates these same scalars by Clip Identity.
+    clip.scale          = jscale;
+    clip.translate_x    = jtranslateX;
+    clip.translate_y    = jtranslateY;
+    clip.rotation_deg   = jrotationDeg;
 
     // Drain any staged Keyframes into the Text Clip's animated_properties, so a
     // Text Clip animates like any other clip (ADR-0033/0036). For a still clip the
@@ -831,6 +841,36 @@ JNI_FN(jboolean, nativeAddTextClip)(JNIEnv* env, jobject, jlong handle,
         return JNI_FALSE;
     }
     return JNI_TRUE;
+}
+
+// Measure a Text Clip's rendered picture size in px (ADR-0003 demo Phase 2): the
+// ink-expanded Text Pass output texture for this content+style on a canvasW×
+// canvasH canvas. Used by the host to size the canvas selection box so it hugs
+// the text (the box geometry needs the source pixel dims, like a video clip).
+// Returns the dims packed as ((width << 32) | height); -1 on failure.
+JNI_FN(jlong, nativeMeasureText)(JNIEnv* env, jobject, jlong handle,
+                                 jstring jcontent, jfloat jsize, jobject jstyle,
+                                 jint canvasW, jint canvasH) {
+    auto* h = holder_of(handle);
+    if (!h || !jcontent) return -1;
+    const char* cc = env->GetStringUTFChars(jcontent, nullptr);
+    std::string content = cc ? cc : "";
+    env->ReleaseStringUTFChars(jcontent, cc);
+    if (content.empty()) return -1;
+
+    avf::TextSpec spec;
+    spec.content = std::move(content);
+    spec.size    = jsize > 0.0f ? jsize : 0.08f;
+    apply_text_style(env, jstyle, spec);
+
+    auto r = h->editor->measure_text(spec, canvasW, canvasH);
+    if (!r) {
+        LOGE("measure_text failed: %s", r.error().message().c_str());
+        return -1;
+    }
+    const std::uint64_t w = static_cast<std::uint32_t>(r.value().width);
+    const std::uint64_t hgt = static_cast<std::uint32_t>(r.value().height);
+    return static_cast<jlong>((w << 32) | hgt);
 }
 
 // Adds a time-ranged Effect Track span (issues 0017 / 0018 / 0019): while the

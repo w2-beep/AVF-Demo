@@ -44,6 +44,19 @@ sealed interface ProjectEdit {
         val translateY: Float,
         val rotationDeg: Float,
     ) : ProjectEdit
+
+    /** Freeze (定格, CONTEXT "Freeze" / ADR-0032): split the video clip at
+     *  [atTimelineUs] and insert a still clip holding the frame at that point for
+     *  [freezeDurationUs]. The clip becomes `left | freeze | right`; [freezeClipId]
+     *  names the inserted still and [rightClipId] the trailing half. Only valid on
+     *  a forward (non-reversed) media clip with the playhead strictly inside it. */
+    data class Freeze(
+        val clipId: String,
+        val atTimelineUs: Long,
+        val freezeClipId: String,
+        val rightClipId: String,
+        val freezeDurationUs: Long,
+    ) : ProjectEdit
 }
 
 fun EditProject.apply(edit: ProjectEdit): EditProject = when (edit) {
@@ -55,9 +68,24 @@ fun EditProject.apply(edit: ProjectEdit): EditProject = when (edit) {
     is ProjectEdit.SetSpeed -> applySetSpeed(edit)
     is ProjectEdit.AddText -> applyAddText(edit)
     is ProjectEdit.SetTransform -> applySetTransform(edit)
+    is ProjectEdit.Freeze -> applyFreeze(edit)
 }
 
 // --- helpers ---------------------------------------------------------------
+
+/**
+ * Return a copy of this project with [transform] applied to clip [clipId]
+ * (unchanged if absent), preserving timing (no repack). For silent, NON-undoable
+ * derived updates — e.g. backfilling a Text Clip's measured source dimensions
+ * (ADR-0003 demo Phase 2), which only feed the canvas selection box geometry and
+ * must not push an edit onto the undo stack or trigger a rebuild.
+ */
+fun EditProject.mapClip(clipId: String, transform: (EditClip) -> EditClip): EditProject {
+    val track = trackOf(clipId) ?: return this
+    return replaceTrack(track.copy(clips = track.clips.map {
+        if (it.id == clipId) transform(it) else it
+    }))
+}
 
 /** Lay a Video track's clips gaplessly from 0 in timeline order (剪映 main track). */
 private fun packGapless(clips: List<EditClip>): List<EditClip> {
@@ -113,6 +141,43 @@ private fun EditProject.applySplit(edit: ProjectEdit.Split): EditProject {
             )
     }
     val newClips = track.clips.flatMap { if (it.id == c.id) listOf(left, right) else listOf(it) }
+    return replaceTrack(repackedVideo(track.copy(clips = newClips)))
+}
+
+private fun EditProject.applyFreeze(edit: ProjectEdit.Freeze): EditProject {
+    val track = trackOf(edit.clipId) ?: return this
+    val c = track.clips.first { it.id == edit.clipId }
+    // Freeze only makes sense on a forward media clip (a still has no frame to
+    // freeze; a reversed clip's source mapping is mirrored — out of scope here).
+    if (c.isStill || c.reversed) return this
+    val at = edit.atTimelineUs
+    if (at <= c.timelineStartUs || at >= c.timelineEndUs) return this
+
+    val s = if (c.speed > 0f) c.speed.toDouble() else 1.0
+    val srcAtT = c.sourceInUs + ((at - c.timelineStartUs) * s).toLong()
+    // left half plays up to the freeze point; the freeze holds srcAtT; the right
+    // half resumes from srcAtT. Timeline positions are fixed up by repackGapless.
+    val left = c.copy(sourceOutUs = srcAtT)
+    val freeze = c.copy(
+        id = edit.freezeClipId,
+        sourceInUs = srcAtT,
+        sourceOutUs = -1L,
+        stillDurationUs = edit.freezeDurationUs.coerceAtLeast(1L),
+        timelineStartUs = at,
+        // A fresh freeze starts at identity transform; it carries the source
+        // pixel dims so its canvas selection box hugs the frozen picture.
+        speed = 1f,
+        scale = 1f, translateX = 0f, translateY = 0f, rotationDeg = 0f,
+    )
+    val right = c.copy(
+        id = edit.rightClipId,
+        sourceInUs = srcAtT,
+        sourceOutUs = c.effectiveSourceOutUs,
+        timelineStartUs = at,
+    )
+    val newClips = track.clips.flatMap {
+        if (it.id == c.id) listOf(left, freeze, right) else listOf(it)
+    }
     return replaceTrack(repackedVideo(track.copy(clips = newClips)))
 }
 

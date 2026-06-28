@@ -93,6 +93,47 @@ class ProjectEditTest {
     }
 
     @Test
+    fun freeze_splits_into_left_freeze_right_and_extends_timeline() {
+        val p = projectWith(videoClip("a", 10_000_000))
+        val out = p.apply(
+            ProjectEdit.Freeze(
+                clipId = "a",
+                atTimelineUs = 3_000_000,
+                freezeClipId = "frz",
+                rightClipId = "a2",
+                freezeDurationUs = 2_000_000,
+            ),
+        )
+        val clips = out.mainVideoTrack!!.sortedClips
+        assertEquals(3, clips.size)
+        // left | freeze | right, laid gaplessly.
+        assertEquals("a", clips[0].id)
+        assertEquals("frz", clips[1].id)
+        assertEquals("a2", clips[2].id)
+        assertEquals(3_000_000L, clips[0].timelineDurationUs)
+        assertTrue(clips[1].isFreeze)
+        assertEquals(2_000_000L, clips[1].timelineDurationUs)
+        assertEquals(3_000_000L, clips[1].timelineStartUs)
+        assertEquals(5_000_000L, clips[2].timelineStartUs)
+        // The freeze adds its own duration on top of the original length.
+        assertEquals(12_000_000L, out.durationUs)
+        // The frozen frame is the source time at the playhead, shared by all three.
+        assertEquals(3_000_000L, clips[1].sourceInUs)
+    }
+
+    @Test
+    fun freeze_is_rejected_on_a_still_clip() {
+        var p = projectWith(videoClip("a", 10_000_000))
+        val t = EditClip(id = "t", sourceUri = "", text = "hi", stillDurationUs = 3_000_000, timelineStartUs = 0)
+        p = p.apply(ProjectEdit.AddText(t))
+        val out = p.apply(
+            ProjectEdit.Freeze("t", 1_000_000, "frz", "t2", 2_000_000),
+        )
+        // No-op: a Text/still clip has no frame to freeze.
+        assertEquals(p, out)
+    }
+
+    @Test
     fun add_text_stacks_onto_new_track_when_overlapping() {
         var p = projectWith(videoClip("a", 10_000_000))
         val t1 = EditClip(id = "t1", sourceUri = "", text = "hello", stillDurationUs = 3_000_000, timelineStartUs = 0)

@@ -11,6 +11,7 @@ import com.example.audio_video_framework_demo.studio.model.EditClip
 import com.example.audio_video_framework_demo.studio.model.EditProject
 import com.example.audio_video_framework_demo.studio.model.ProjectEdit
 import com.example.audio_video_framework_demo.studio.model.apply
+import com.example.audio_video_framework_demo.studio.model.mapClip
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -101,6 +102,7 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
         when (intent) {
             is EditorIntent.Import -> onImport(intent.sources)
             EditorIntent.SplitAtPlayhead -> onSplit()
+            EditorIntent.FreezeAtPlayhead -> onFreeze()
             EditorIntent.DeleteSelected -> onDelete()
             EditorIntent.DuplicateSelected -> onDuplicate()
             is EditorIntent.MoveSelected -> selected()?.let { commit(_state.value.project.apply(ProjectEdit.Move(it.id, intent.toTimelineUs))) }
@@ -157,6 +159,35 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
         commit(st.project.apply(ProjectEdit.Split(target.id, st.playheadUs, nextClipId())))
     }
 
+    private fun onFreeze() {
+        val st = _state.value
+        // Freeze the frame under the playhead in the clip it sits inside (the
+        // selected one if it qualifies, else the main-track clip at the playhead).
+        val target = st.selectedClip
+            ?.takeIf { !it.isStill && !it.reversed && it.timelineStartUs < st.playheadUs && st.playheadUs < it.timelineEndUs }
+            ?: st.project.mainVideoTrack?.clips?.firstOrNull {
+                !it.isStill && !it.reversed && it.timelineStartUs < st.playheadUs && st.playheadUs < it.timelineEndUs
+            }
+        if (target == null) {
+            _state.update { it.copy(message = "把播放头移到视频片段中间再定格") }
+            return
+        }
+        val freezeId = nextClipId()
+        commit(
+            st.project.apply(
+                ProjectEdit.Freeze(
+                    clipId = target.id,
+                    atTimelineUs = st.playheadUs,
+                    freezeClipId = freezeId,
+                    rightClipId = nextClipId(),
+                    freezeDurationUs = DEFAULT_FREEZE_US,
+                ),
+            ),
+        )
+        // Select the new freeze still so the canvas box is ready to manipulate.
+        _state.update { it.copy(selectedClipId = freezeId) }
+    }
+
     private fun onDelete() {
         val sel = selected() ?: return
         commit(_state.value.project.apply(ProjectEdit.Delete(sel.id)))
@@ -171,7 +202,7 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
 
     private fun onAddText(text: String) {
         val st = _state.value
-        val clip = EditClip(
+        var clip = EditClip(
             id = nextClipId(),
             sourceUri = "",
             text = text,
@@ -182,8 +213,26 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
             dstY = 0.78f,
             dstH = 0.18f,
         )
+        // Best-effort: measure the rendered text box so the canvas selection box
+        // hugs it (ADR-0003 demo Phase 2). Null when no editor/font yet — onSelect
+        // backfills lazily after the next rebuild.
+        measureTextDims(clip)?.let { (w, h) -> clip = clip.copy(sourceWidth = w, sourceHeight = h) }
         textTrackPlaced = true
         commit(st.project.apply(ProjectEdit.AddText(clip)))
+    }
+
+    /** The rendered px size of [clip]'s text on the current project canvas, or
+     *  null if it isn't a Text Clip or the engine can't measure yet. */
+    private fun measureTextDims(clip: EditClip): Pair<Int, Int>? {
+        if (!clip.isText) return null
+        val p = _state.value.project
+        return engine.measureText(
+            content = clip.text!!,
+            sizeFrac = clip.textSizeFrac,
+            canvasWidth = p.projectWidth,
+            canvasHeight = p.projectHeight,
+            style = clip.textStyle,
+        )
     }
 
     private fun onUndo() {
@@ -228,6 +277,16 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
         // 剪映: selecting a clip whose span doesn't cover the playhead seeks into
         // it, so the canvas selection box is always over a visible picture.
         val clip = clipId?.let { _state.value.project.findClip(it) } ?: return
+        // Backfill a Text Clip's rendered px size on first select if it wasn't
+        // measured at add time (no editor/font yet). Dims only feed the canvas
+        // selection box geometry, so update the project silently (no undo/rebuild).
+        if (clip.isText && (clip.sourceWidth <= 0 || clip.sourceHeight <= 0)) {
+            measureTextDims(clip)?.let { (w, h) ->
+                setProject(_state.value.project.mapClip(clip.id) {
+                    it.copy(sourceWidth = w, sourceHeight = h)
+                })
+            }
+        }
         val ph = _state.value.playheadUs
         // The native worker composites the frame snapped DOWN to the project
         // composition grid (k·frameUs), NOT the raw µs playhead. At a split the
@@ -421,6 +480,7 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
         private const val MAX_HISTORY = 50
         private const val TAG = "StudioVM"
         private const val DEFAULT_TEXT_US = 3_000_000L
+        private const val DEFAULT_FREEZE_US = 3_000_000L
         private const val END_EPSILON_US = 200_000L
         const val MIN_PPS = 20f
         const val MAX_PPS = 320f

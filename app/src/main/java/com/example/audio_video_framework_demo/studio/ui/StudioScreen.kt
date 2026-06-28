@@ -314,7 +314,11 @@ private fun TextPanel(onIntent: (EditorIntent) -> Unit) {
             onValueChange = { text = it },
             label = { Text("输入文字") },
             modifier = Modifier.fillMaxWidth(),
-            singleLine = true,
+            // 多行:软键盘回车插入换行(singleLine=true 会把 IME 动作变成「完成」,
+            // 吞掉换行)。native Text Pass 支持 \n 换行(ADR-0037)。
+            singleLine = false,
+            minLines = 2,
+            maxLines = 5,
         )
         Spacer(Modifier.height(8.dp))
         Button(

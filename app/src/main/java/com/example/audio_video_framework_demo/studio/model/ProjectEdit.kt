@@ -33,6 +33,17 @@ sealed interface ProjectEdit {
 
     /** Add a pre-formed Text Clip; placed on a text track at its timelineStart. */
     data class AddText(val clip: EditClip) : ProjectEdit
+
+    /** Set a clip's static Layout transform (canvas direct manipulation,
+     *  ADR-0003). A pure re-parameterisation: it never moves the clip on the
+     *  timeline, so no repack is needed. */
+    data class SetTransform(
+        val clipId: String,
+        val scale: Float,
+        val translateX: Float,
+        val translateY: Float,
+        val rotationDeg: Float,
+    ) : ProjectEdit
 }
 
 fun EditProject.apply(edit: ProjectEdit): EditProject = when (edit) {
@@ -43,6 +54,7 @@ fun EditProject.apply(edit: ProjectEdit): EditProject = when (edit) {
     is ProjectEdit.Trim -> applyTrim(edit)
     is ProjectEdit.SetSpeed -> applySetSpeed(edit)
     is ProjectEdit.AddText -> applyAddText(edit)
+    is ProjectEdit.SetTransform -> applySetTransform(edit)
 }
 
 // --- helpers ---------------------------------------------------------------
@@ -145,6 +157,24 @@ private fun EditProject.applySetSpeed(edit: ProjectEdit.SetSpeed): EditProject {
         if (it.id == edit.clipId) it.copy(speed = speed, pitchFollow = edit.pitchFollow) else it
     }
     return replaceTrack(repackedVideo(track.copy(clips = newClips)))
+}
+
+private fun EditProject.applySetTransform(edit: ProjectEdit.SetTransform): EditProject {
+    val track = trackOf(edit.clipId) ?: return this
+    val newClips = track.clips.map {
+        if (it.id == edit.clipId) {
+            it.copy(
+                scale = edit.scale,
+                translateX = edit.translateX,
+                translateY = edit.translateY,
+                rotationDeg = edit.rotationDeg,
+            )
+        } else {
+            it
+        }
+    }
+    // Pure re-parameterisation: do NOT repack (transform never changes timing).
+    return replaceTrack(track.copy(clips = newClips))
 }
 
 private fun EditProject.applyAddText(edit: ProjectEdit.AddText): EditProject {

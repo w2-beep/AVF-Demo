@@ -36,14 +36,16 @@ class StudioActivity : ComponentActivity() {
             override fun onPicked(displayName: String, fd: Int) {
                 val path = picker.sourcePath ?: return
                 lifecycleScope.launch {
-                    val durUs = withContext(Dispatchers.IO) { probeDurationUs(path) }
+                    val probed = withContext(Dispatchers.IO) { probe(path) }
                     vm.dispatch(
                         EditorIntent.Import(
                             listOf(
                                 ImportSource(
                                     path = path,
-                                    durationUs = if (durUs > 0) durUs else EditClip.DEFAULT_CLIP_US,
+                                    durationUs = if (probed.durationUs > 0) probed.durationUs else EditClip.DEFAULT_CLIP_US,
                                     displayName = displayName,
+                                    width = probed.width,
+                                    height = probed.height,
                                 ),
                             ),
                         ),
@@ -70,14 +72,21 @@ class StudioActivity : ComponentActivity() {
         }
     }
 
-    private fun probeDurationUs(path: String): Long {
+    private data class Probed(val durationUs: Long, val width: Int, val height: Int)
+
+    private fun probe(path: String): Probed {
         val mmr = MediaMetadataRetriever()
         return try {
             mmr.setDataSource(path)
             val ms = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: -1L
-            if (ms > 0) ms * 1000L else -1L
+            val w = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: 0
+            val h = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 0
+            val rot = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull() ?: 0
+            // 90/270 rotation swaps the displayed aspect.
+            val (dw, dh) = if (rot == 90 || rot == 270) h to w else w to h
+            Probed(if (ms > 0) ms * 1000L else -1L, dw, dh)
         } catch (_: Exception) {
-            -1L
+            Probed(-1L, 0, 0)
         } finally {
             try { mmr.release() } catch (_: Exception) {}
         }

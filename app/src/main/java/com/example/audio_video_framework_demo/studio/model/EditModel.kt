@@ -50,9 +50,22 @@ data class EditClip(
     val dstY: Float = 0f,
     val dstW: Float = 1f,
     val dstH: Float = 1f,
+    // Layout transform (剪映 基础变换, ADR-0034 / ADR-0003 demo): a SIMILARITY
+    // transform on top of the aspect-fitted dst rect, manipulated on the canvas.
+    // [scale] multiplies about the fitted-box centre (1 = fit); [translateX] /
+    // [translateY] shift in canvas-normalised fractions (right/down +);
+    // [rotationDeg] rotates clockwise. Identity (default) = no transform.
+    val scale: Float = 1f,
+    val translateX: Float = 0f,
+    val translateY: Float = 0f,
+    val rotationDeg: Float = 0f,
     /** Best-effort known source length (us); -1 if unknown. Lets us resolve a
      *  -1 [sourceOutUs] and clamp trims. Backend may fill this later. */
     val sourceDurationUs: Long = -1L,
+    /** Source pixel dimensions (probed on import); 0 if unknown. Lets the canvas
+     *  draw a selection box that hugs the aspect-fitted picture (ADR-0003). */
+    val sourceWidth: Int = 0,
+    val sourceHeight: Int = 0,
 ) {
     val isText: Boolean get() = !text.isNullOrEmpty()
     val isFreeze: Boolean get() = !isText && stillDurationUs > 0 && sourceUri.isNotEmpty()

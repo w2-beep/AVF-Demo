@@ -156,6 +156,15 @@ class NativeEditor {
         // stable id so a Timeline Reconcile can reuse this clip's open source
         // across edits. Empty (default) = the legacy anonymous add path.
         id: String = "",
+        // Static Layout transform (剪映 基础变换, ADR-0034 / ADR-0003 demo):
+        // canvas-manipulated scale (about the fitted-box centre), translate
+        // (canvas-normalised fraction, right/down +) and rotation (clockwise °).
+        // Identity (default) = no transform. Carried as scalars so the live
+        // [setClipTransform] fast-path stays authoritative.
+        scale: Float = 1.0f,
+        translateX: Float = 0.0f,
+        translateY: Float = 0.0f,
+        rotationDeg: Float = 0.0f,
     ): Boolean {
         check(handle != 0L) { "editor already released" }
         return nativeAddClipFull(
@@ -164,7 +173,28 @@ class NativeEditor {
             trackId, gain, opacity,
             dstX, dstY, dstW, dstH, speed, pitchFollow,
             freezeDurationUs, reversed,
+            scale, translateX, translateY, rotationDeg,
         )
+    }
+
+    /**
+     * Live-set one clip's static Layout transform by Clip Identity WITHOUT a
+     * reconcile/rebuild (ADR-0003 demo: canvas direct manipulation). Stream this
+     * per gesture-move so the clip tracks the finger; persist the final value
+     * into the host timeline on gesture end (no rebuild needed — it is already
+     * live). [scale] is the multiplier about the fitted-box centre, [translateX]
+     * / [translateY] canvas-normalised fractions (right/down +), [rotationDeg]
+     * clockwise. Returns false if not prepared or no live clip carries [id].
+     */
+    fun setClipTransform(
+        id: String,
+        scale: Float,
+        translateX: Float,
+        translateY: Float,
+        rotationDeg: Float,
+    ): Boolean {
+        check(handle != 0L) { "editor already released" }
+        return nativeSetClipTransform(handle, id, scale, translateX, translateY, rotationDeg)
     }
 
     /**
@@ -445,6 +475,11 @@ class NativeEditor {
         dstX: Float, dstY: Float, dstW: Float, dstH: Float,
         speed: Double, pitchFollow: Boolean,
         freezeDurationUs: Long, reversed: Boolean,
+        scale: Float, translateX: Float, translateY: Float, rotationDeg: Float,
+    ): Boolean
+    private external fun nativeSetClipTransform(
+        handle: Long, id: String,
+        scale: Float, translateX: Float, translateY: Float, rotationDeg: Float,
     ): Boolean
     private external fun nativeSetDefaultFont(handle: Long, bytes: ByteArray): Boolean
     @Suppress("LongParameterList")

@@ -148,8 +148,26 @@ class TimelineEngine {
             freezeDurationUs = if (c.isFreeze) c.stillDurationUs else -1L,
             reversed = c.reversed,
             id = c.id,
+            scale = c.scale,
+            translateX = c.translateX,
+            translateY = c.translateY,
+            rotationDeg = c.rotationDeg,
         )
     }
+
+    /**
+     * Live-set a clip's static Layout transform WITHOUT a rebuild/reconcile
+     * (ADR-0003 demo: canvas direct manipulation). Returns false if the editor
+     * isn't prepared or the clip isn't live (caller falls back to a commit).
+     */
+    @Synchronized
+    fun setClipTransform(
+        id: String,
+        scale: Float,
+        translateX: Float,
+        translateY: Float,
+        rotationDeg: Float,
+    ): Boolean = editor?.setClipTransform(id, scale, translateX, translateY, rotationDeg) ?: false
 
     @Synchronized fun play(): Boolean = editor?.play() ?: false
     @Synchronized fun pause(): Boolean = editor?.pause() ?: false

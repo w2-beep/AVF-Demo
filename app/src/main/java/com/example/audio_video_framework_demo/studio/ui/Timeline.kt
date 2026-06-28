@@ -41,6 +41,7 @@ import com.example.audio_video_framework_demo.studio.model.EditClip
 import com.example.audio_video_framework_demo.studio.model.EditTrack
 import com.example.audio_video_framework_demo.studio.model.TrackKind
 import kotlin.math.roundToInt
+import kotlinx.coroutines.withTimeoutOrNull
 
 private val RulerH = 26.dp
 private val VideoH = 58.dp
@@ -74,6 +75,12 @@ fun Timeline(
     val playheadState = rememberUpdatedState(state.playheadUs)
     val ppsState = rememberUpdatedState(pps)
     val durationState = rememberUpdatedState(state.durationUs)
+    // Fresh values for the single scrub/move arbiter (keyed on Unit so the live
+    // gesture never restarts mid-drag).
+    val tracksState = rememberUpdatedState(state.project.tracks)
+    val textTracksState = rememberUpdatedState(textTracks)
+    val selectedIdState = rememberUpdatedState(state.selectedClipId)
+    val selectedClipState = rememberUpdatedState(state.selectedClip)
 
     // Live gesture previews (committed on release so the canvas stays cheap).
     var dragOffsetPx by remember { mutableStateOf(0f) }
@@ -96,33 +103,85 @@ fun Timeline(
         Canvas(
             modifier = Modifier
                 .fillMaxSize()
-                // Combined scrub (1-finger pan = seek) + pinch (zoom px/s). Keyed on
-                // a stable value and accumulated locally so a seek does not restart
-                // the gesture; commit (interactive=false) on release.
+                // SINGLE gesture arbiter for the whole timeline (no overlapping
+                // gesture regions, so behaviour is deterministic everywhere):
+                //   • pinch                -> zoom (px/s)
+                //   • drag                 -> scrub (seek), committed on release
+                //   • press-hold a SELECTED clip, THEN drag -> move that clip
+                // The move branch is entered ONLY when the touch starts on the
+                // already-selected clip AND the finger stays still past the
+                // long-press timeout; any earlier movement is a scrub, so a
+                // selected clip under the centre playhead never blocks scrubbing.
                 .pointerInput(Unit) {
                     awaitEachGesture {
-                        awaitFirstDown(requireUnconsumed = false)
-                        var liveUs = playheadState.value
-                        var moved = false
-                        var pressed = true
-                        while (pressed) {
-                            val event = awaitPointerEvent()
-                            val zoom = event.calculateZoom()
-                            if (zoom != 1f) {
-                                onIntent(EditorIntent.SetZoom((ppsState.value * zoom).coerceIn(20f, 320f)))
+                        val down = awaitFirstDown(requireUnconsumed = false)
+                        val pxPerUs0 = ppsState.value / 1_000_000f
+                        val downUs = playheadState.value + ((down.position.x - centerX) / pxPerUs0).toLong()
+                        val hit = hitTest(
+                            tracksState.value, downUs, down.position.y,
+                            videoTop, videoPx, textTop, textRowPx, textTracksState.value,
+                        )
+                        val onSelected = hit != null && hit.id == selectedIdState.value
+
+                        var moveMode = false
+                        if (onSelected) {
+                            // true = moved first (scrub) · false = released (tap) ·
+                            // null = held still past timeout (move).
+                            val sloped = withTimeoutOrNull(viewConfiguration.longPressTimeoutMillis) {
+                                while (true) {
+                                    val e = awaitPointerEvent()
+                                    val ch = e.changes.firstOrNull { it.id == down.id }
+                                        ?: return@withTimeoutOrNull false
+                                    if (!ch.pressed) return@withTimeoutOrNull false
+                                    if ((ch.position - down.position).getDistance() > viewConfiguration.touchSlop) {
+                                        return@withTimeoutOrNull true
+                                    }
+                                }
+                                @Suppress("UNREACHABLE_CODE") false
                             }
-                            val panX = event.calculatePan().x
-                            if (panX != 0f) {
-                                val curPxPerUs = ppsState.value / 1_000_000f
-                                liveUs = (liveUs - (panX / curPxPerUs).toLong())
-                                    .coerceIn(0L, durationState.value.coerceAtLeast(0L))
-                                onIntent(EditorIntent.Seek(liveUs, interactive = true))
-                                moved = true
-                                event.changes.forEach { if (it.positionChanged()) it.consume() }
-                            }
-                            pressed = event.changes.any { it.pressed }
+                            if (sloped == false) return@awaitEachGesture  // tap: selection handled separately
+                            moveMode = sloped == null
                         }
-                        if (moved) onIntent(EditorIntent.Seek(liveUs, interactive = false))
+
+                        if (moveMode) {
+                            var pressed = true
+                            while (pressed) {
+                                val e = awaitPointerEvent()
+                                val dx = e.calculatePan().x
+                                if (dx != 0f) {
+                                    dragOffsetPx += dx
+                                    e.changes.forEach { if (it.positionChanged()) it.consume() }
+                                }
+                                pressed = e.changes.any { it.pressed }
+                            }
+                            val s = selectedClipState.value
+                            if (s != null) {
+                                onIntent(EditorIntent.MoveSelected((s.timelineStartUs + (dragOffsetPx / pxPerUs0).toLong()).coerceAtLeast(0L)))
+                            }
+                            dragOffsetPx = 0f
+                        } else {
+                            var liveUs = playheadState.value
+                            var moved = false
+                            var pressed = true
+                            while (pressed) {
+                                val event = awaitPointerEvent()
+                                val zoom = event.calculateZoom()
+                                if (zoom != 1f) {
+                                    onIntent(EditorIntent.SetZoom((ppsState.value * zoom).coerceIn(20f, 320f)))
+                                }
+                                val panX = event.calculatePan().x
+                                if (panX != 0f) {
+                                    val curPxPerUs = ppsState.value / 1_000_000f
+                                    liveUs = (liveUs - (panX / curPxPerUs).toLong())
+                                        .coerceIn(0L, durationState.value.coerceAtLeast(0L))
+                                    onIntent(EditorIntent.Seek(liveUs, interactive = true))
+                                    moved = true
+                                    event.changes.forEach { if (it.positionChanged()) it.consume() }
+                                }
+                                pressed = event.changes.any { it.pressed }
+                            }
+                            if (moved) onIntent(EditorIntent.Seek(liveUs, interactive = false))
+                        }
                     }
                 }
                 .pointerInput(state.project) {
@@ -173,21 +232,10 @@ fun Timeline(
             val left = baseLeft + dragOffsetPx + trimLeftPx
             val width = (baseW + trimRightPx - trimLeftPx).coerceAtLeast(handleWpx)
 
-            // Move body (drag to reposition).
-            Box(
-                Modifier
-                    .offset { IntOffset(left.roundToInt(), rowTop.roundToInt()) }
-                    .size(with(density) { width.toDp() }, with(density) { rowH.toDp() })
-                    .pointerInput(sel.id, pps) {
-                        detectDragGestures(
-                            onDragEnd = {
-                                onIntent(EditorIntent.MoveSelected((sel.timelineStartUs + (dragOffsetPx / pxPerUs).toLong()).coerceAtLeast(0L)))
-                                dragOffsetPx = 0f
-                            },
-                            onDrag = { change, drag -> change.consume(); dragOffsetPx += drag.x },
-                        )
-                    },
-            )
+            // Clip move is handled by the single timeline gesture arbiter above
+            // (press-hold the selected clip, then drag), so there is NO overlapping
+            // move-body Box here — that overlap was what made scrubbing flaky.
+            // Only the small edge trim handles remain as their own gesture regions.
 
             // Left trim handle.
             Box(

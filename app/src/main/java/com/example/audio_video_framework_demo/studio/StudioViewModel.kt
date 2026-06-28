@@ -114,7 +114,12 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
             is EditorIntent.Seek -> onSeek(intent.toTimelineUs, intent.interactive)
             is EditorIntent.StepFrames -> onStep(intent.frames)
 
-            is EditorIntent.Select -> _state.update { it.copy(selectedClipId = intent.clipId) }
+            is EditorIntent.TransformLive ->
+                onTransformLive(intent.scale, intent.translateX, intent.translateY, intent.rotationDeg)
+            is EditorIntent.TransformCommit ->
+                onTransformCommit(intent.scale, intent.translateX, intent.translateY, intent.rotationDeg)
+
+            is EditorIntent.Select -> onSelect(intent.clipId)
             is EditorIntent.SelectTool -> _state.update { it.copy(activeTool = intent.toolId) }
             is EditorIntent.SetZoom -> _state.update { it.copy(pxPerSecond = intent.pxPerSecond.coerceIn(MIN_PPS, MAX_PPS)) }
 
@@ -134,6 +139,8 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
                 sourceInUs = 0L,
                 sourceOutUs = -1L,
                 sourceDurationUs = s.durationUs,
+                sourceWidth = s.width,
+                sourceHeight = s.height,
             )
         }
         commit(_state.value.project.apply(ProjectEdit.Import(clips)))
@@ -201,6 +208,56 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
         redoStack.clear()
         setProject(newProject)
         scheduleRebuild()
+    }
+
+    /** Commit a pure re-parameterisation whose effect is ALREADY live in native
+     *  (e.g. a canvas transform streamed via [onTransformLive]). Records undo
+     *  history and updates the immutable project but does NOT rebuild/reconcile,
+     *  so there is no flash (ADR-0003). */
+    private fun commitNoRebuild(newProject: EditProject) {
+        undoStack.addLast(_state.value.project)
+        if (undoStack.size > MAX_HISTORY) undoStack.removeFirst()
+        redoStack.clear()
+        setProject(newProject)
+    }
+
+    // --- canvas direct manipulation (ADR-0003) ---------------------------
+
+    private fun onSelect(clipId: String?) {
+        _state.update { it.copy(selectedClipId = clipId) }
+        // 剪映: selecting a clip whose span doesn't cover the playhead seeks into
+        // it, so the canvas selection box is always over a visible picture.
+        val clip = clipId?.let { _state.value.project.findClip(it) } ?: return
+        val ph = _state.value.playheadUs
+        // The native worker composites the frame snapped DOWN to the project
+        // composition grid (k·frameUs), NOT the raw µs playhead. At a split the
+        // boundary clip.start sits between grid frames, so the grid frame just
+        // below the playhead still belongs to the PREVIOUS clip — selecting the
+        // right half then shows that clip's picture AND its transform ("content
+        // changed but position didn't"). Decide using the grid frame native will
+        // actually show, and seek to the first grid frame INSIDE the clip (+half
+        // a frame) so ms-truncation and grid-snapping both land within it.
+        val frameUs = 1_000_000L / _state.value.project.projectFps.coerceAtLeast(1)
+        val gridUs = (ph / frameUs) * frameUs
+        val needSeek = gridUs < clip.timelineStartUs || gridUs >= clip.timelineEndUs
+        val firstFrameUs = ((clip.timelineStartUs + frameUs - 1L) / frameUs) * frameUs
+        val into = (firstFrameUs + frameUs / 2L)
+            .coerceAtMost((clip.timelineEndUs - 1L).coerceAtLeast(clip.timelineStartUs))
+        if (needSeek) {
+            onSeek(into, interactive = false)
+        }
+    }
+
+    private fun onTransformLive(scale: Float, tx: Float, ty: Float, rot: Float) {
+        val id = _state.value.selectedClipId ?: return
+        engine.setClipTransform(id, scale, tx, ty, rot)
+    }
+
+    private fun onTransformCommit(scale: Float, tx: Float, ty: Float, rot: Float) {
+        val id = _state.value.selectedClipId ?: return
+        // Make sure the final value is live even if no live tick streamed it.
+        engine.setClipTransform(id, scale, tx, ty, rot)
+        commitNoRebuild(_state.value.project.apply(ProjectEdit.SetTransform(id, scale, tx, ty, rot)))
     }
 
     private fun setProject(p: EditProject) {

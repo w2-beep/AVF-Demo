@@ -2,11 +2,16 @@ package com.example.audio_video_framework_demo.studio
 
 import com.example.audio_video_framework_demo.studio.model.EditProject
 
-/** A media file chosen for import (path already resolved by the picker). */
+/** A media file chosen for import (path already resolved by the picker).
+ *  [width]/[height] are the DISPLAY pixel dimensions (rotation already applied);
+ *  0 = unknown. They let the canvas draw a selection box that hugs the
+ *  aspect-fitted picture (ADR-0003). */
 data class ImportSource(
     val path: String,
     val durationUs: Long,
     val displayName: String,
+    val width: Int = 0,
+    val height: Int = 0,
 )
 
 /**
@@ -59,6 +64,18 @@ sealed interface EditorIntent {
     object PlayPause : EditorIntent
     data class Seek(val toTimelineUs: Long, val interactive: Boolean) : EditorIntent
     data class StepFrames(val frames: Int) : EditorIntent
+
+    // --- canvas direct manipulation (ADR-0003) ---
+    /** Live transform of the selected clip during a drag — streamed straight to
+     *  native (no project change, no rebuild) so the picture tracks the finger. */
+    data class TransformLive(
+        val scale: Float, val translateX: Float, val translateY: Float, val rotationDeg: Float,
+    ) : EditorIntent
+    /** Gesture end: persist the final transform into the immutable timeline +
+     *  one undo entry, WITHOUT a rebuild (the value is already live). */
+    data class TransformCommit(
+        val scale: Float, val translateX: Float, val translateY: Float, val rotationDeg: Float,
+    ) : EditorIntent
 
     // --- selection / ui-only ---
     data class Select(val clipId: String?) : EditorIntent

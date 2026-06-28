@@ -651,7 +651,9 @@ JNI_FN(jboolean, nativeAddClipFull)(JNIEnv* env, jobject, jlong handle,
                                     jfloat jdstW, jfloat jdstH,
                                     jdouble jspeed, jboolean jpitchFollow,
                                     jlong jfreezeDurationUs,
-                                    jboolean jreversed) {
+                                    jboolean jreversed,
+                                    jfloat jscale, jfloat jtranslateX,
+                                    jfloat jtranslateY, jfloat jrotationDeg) {
     auto* h = holder_of(handle);
     if (!h || !juri) return JNI_FALSE;
 
@@ -700,11 +702,43 @@ JNI_FN(jboolean, nativeAddClipFull)(JNIEnv* env, jobject, jlong handle,
     // Reverse (倒放, ADR-0031): play this clip's span backwards via a reversed
     // rendition (materialize_reversals must run before prepare).
     clip.reversed       = (jreversed == JNI_TRUE);
+    // Static Layout transform (剪映 基础变换, ADR-0034 / ADR-0003 demo): the
+    // canvas-manipulated scale/translate/rotation, carried as scalars so the
+    // live set_clip_transform fast-path (which mutates the same scalars) stays
+    // authoritative. Keyframe animation is a disjoint future feature.
+    clip.scale          = jscale;
+    clip.translate_x    = jtranslateX;
+    clip.translate_y    = jtranslateY;
+    clip.rotation_deg   = jrotationDeg;
     effects_from_jarray(env, jeffects, clip.effects);
 
     auto r = h->editor->add_clip(std::move(clip));
     if (!r) {
         LOGE("add_clip(full) failed: %s", r.error().message().c_str());
+        return JNI_FALSE;
+    }
+    return JNI_TRUE;
+}
+
+// Live-set one clip's static Layout transform by Clip Identity WITHOUT a
+// reconcile/rebuild (ADR-0003 demo: canvas direct manipulation). The host
+// streams this per gesture-move so the clip tracks the finger; it commits the
+// final value into its own immutable timeline on gesture end (no rebuild — the
+// value is already live). Returns false if not prepared or no live clip has id.
+JNI_FN(jboolean, nativeSetClipTransform)(JNIEnv* env, jobject, jlong handle,
+                                         jstring jid, jfloat jscale,
+                                         jfloat jtranslateX, jfloat jtranslateY,
+                                         jfloat jrotationDeg) {
+    auto* h = holder_of(handle);
+    if (!h || !jid) return JNI_FALSE;
+    const char* ic = env->GetStringUTFChars(jid, nullptr);
+    std::string id = ic ? ic : "";
+    env->ReleaseStringUTFChars(jid, ic);
+    if (id.empty()) return JNI_FALSE;
+    auto r = h->editor->set_clip_transform(id, jscale, jtranslateX, jtranslateY,
+                                           jrotationDeg);
+    if (!r) {
+        LOGE("set_clip_transform failed: %s", r.error().message().c_str());
         return JNI_FALSE;
     }
     return JNI_TRUE;

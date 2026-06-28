@@ -49,6 +49,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -110,11 +111,30 @@ fun StudioScreen(
                         val paneRatio = maxWidth.value / maxHeight.value
                         val fitW = if (paneRatio > ratio) maxHeight * ratio else maxWidth
                         val fitH = if (paneRatio > ratio) maxHeight else maxWidth / ratio
-                        PreviewSurface(
-                            modifier = Modifier.size(fitW, fitH),
-                            onSurfaceAvailable = onSurfaceAvailable,
-                            onSurfaceDestroyed = onSurfaceDestroyed,
-                        )
+                        Box(Modifier.size(fitW, fitH)) {
+                            PreviewSurface(
+                                modifier = Modifier.fillMaxSize(),
+                                onSurfaceAvailable = onSurfaceAvailable,
+                                onSurfaceDestroyed = onSurfaceDestroyed,
+                            )
+                            // 剪映 canvas direct manipulation (ADR-0003): show the
+                            // transform box when a (non-text) clip is selected and
+                            // visible at the playhead.
+                            val sel = state.selectedClip
+                            if (sel != null && !sel.isText &&
+                                state.playheadUs >= sel.timelineStartUs &&
+                                state.playheadUs < sel.timelineEndUs
+                            ) {
+                                val density = LocalDensity.current
+                                CanvasTransformOverlay(
+                                    paneWidthPx = with(density) { fitW.toPx() },
+                                    paneHeightPx = with(density) { fitH.toPx() },
+                                    clip = sel,
+                                    onIntent = onIntent,
+                                    modifier = Modifier.fillMaxSize(),
+                                )
+                            }
+                        }
                     }
                     if (state.isRebuilding) {
                         CircularProgressIndicator(color = StudioColors.Accent)

@@ -187,9 +187,28 @@ fun Timeline(
                 .pointerInput(state.project) {
                     detectTapGestures(
                         onTap = { pos ->
-                            val tappedUs = playheadState.value + ((pos.x - centerX) / (ppsState.value / 1_000_000f)).toLong()
-                            val hit = hitTest(state.project.tracks, tappedUs, pos.y, videoTop, videoPx, textTop, textRowPx, textTracks)
-                            onIntent(EditorIntent.Select(hit?.id))
+                            val pxPerUs0 = ppsState.value / 1_000_000f
+                            val tappedUs = playheadState.value + ((pos.x - centerX) / pxPerUs0).toLong()
+                            // A tap on a Keyframe diamond of the SELECTED clip seeks
+                            // to it (so it can be edited / deleted); else it selects.
+                            val sel = selectedClipState.value
+                            val kfHit = sel?.let { s ->
+                                val (rowTop, rowH) = rowOf(s, state.project.trackOf(s.id), videoTop, videoPx, textTop, textRowPx, textTracks)
+                                if (pos.y in rowTop..(rowTop + rowH)) {
+                                    val tolUs = (14f / pxPerUs0).toLong()
+                                    s.keyframes.mapNotNull { s.keyframeTimelineUs(it.atUs) }
+                                        .minByOrNull { kotlin.math.abs(it - tappedUs) }
+                                        ?.takeIf { kotlin.math.abs(it - tappedUs) <= tolUs }
+                                } else {
+                                    null
+                                }
+                            }
+                            if (kfHit != null) {
+                                onIntent(EditorIntent.Seek(kfHit, interactive = false))
+                            } else {
+                                val hit = hitTest(state.project.tracks, tappedUs, pos.y, videoTop, videoPx, textTop, textRowPx, textTracks)
+                                onIntent(EditorIntent.Select(hit?.id))
+                            }
                         },
                     )
                 },
@@ -209,6 +228,22 @@ fun Timeline(
                 val top = textTop + i * (textRowPx + 2f)
                 for (clip in tt.sortedClips) {
                     drawTextClipBlock(this, clip, usToX(clip.timelineStartUs), clip.timelineDurationUs * pxPerUs, top, textRowPx, state.selectedClipId == clip.id)
+                }
+            }
+
+            // Keyframe diamonds on the selected clip (剪映 关键帧, demo ADR-0004).
+            state.selectedClip?.let { sel ->
+                val (rowTop, rowH) = rowOf(sel, state.project.trackOf(sel.id), videoTop, videoPx, textTop, textRowPx, textTracks)
+                val cy = rowTop + rowH - 9f
+                val playGrid = run {
+                    val f = 1_000_000L / state.project.projectFps.coerceAtLeast(1)
+                    (playheadUs / f) * f
+                }
+                for (k in sel.keyframes) {
+                    val t = sel.keyframeTimelineUs(k.atUs) ?: continue
+                    val onPlayhead = kotlin.math.abs(t - playGrid) <=
+                        (1_000_000L / state.project.projectFps.coerceAtLeast(1)) / 2 + 1
+                    drawKeyframeDiamond(this, usToX(t), cy, onPlayhead)
                 }
             }
 
@@ -401,6 +436,22 @@ private fun drawAudioLane(scope: DrawScope, leftX: Float, widthPx: Float, top: F
     while (wx < leftX + widthPx - 4f) {
         drawLine(Color(0x55FFFFFF), Offset(wx, midY - 3f), Offset(wx, midY + 3f), strokeWidth = 1.5f)
         wx += 6f
+    }
+}
+
+private fun drawKeyframeDiamond(scope: DrawScope, cx: Float, cy: Float, filled: Boolean) = with(scope) {
+    if (cx < -16f || cx > size.width + 16f) return@with
+    val r = 7f
+    val path = androidx.compose.ui.graphics.Path().apply {
+        moveTo(cx, cy - r); lineTo(cx + r, cy); lineTo(cx, cy + r); lineTo(cx - r, cy); close()
+    }
+    // White core so it reads on any clip tint; accent ring when it sits on the
+    // playhead (the one the ◆ button would delete).
+    drawPath(path, Color.White)
+    if (filled) {
+        drawPath(path, StudioColors.Accent, style = androidx.compose.ui.graphics.drawscope.Stroke(width = 3f))
+    } else {
+        drawPath(path, Color(0xCC000000), style = androidx.compose.ui.graphics.drawscope.Stroke(width = 1.5f))
     }
 }
 

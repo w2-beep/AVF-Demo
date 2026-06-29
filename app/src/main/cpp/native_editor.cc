@@ -22,6 +22,7 @@
 #include "avf/api/editor.h"
 #include "avf/core/clock_time.h"
 #include "avf/core/error.h"
+#include "avf/core/logger.h"
 #include "avf/core/result.h"
 #include "avf/platforms/android/android_jvm.h"
 
@@ -96,13 +97,26 @@ void consume_staged_keyframes(Holder* h, avf::ClipDescriptor& clip) {
             avf::Keyframe{avf::ClockTime::from_microseconds(k.source_time_us),
                           k.value, avf::Interp::Linear});
     }
+    // Per-channel counts BEFORE moving the vectors, for the diagnostic below
+    // (demo ADR-0004): lets /sdcard/AVF/avf-demo.log confirm Keyframes actually
+    // reached the core for this clip, and on which channels.
+    const std::size_t total = h->staged_keys.size();
+    const std::size_t n_op = by_channel[0].size(), n_gain = by_channel[1].size(),
+                      n_sc = by_channel[2].size(), n_tx = by_channel[3].size(),
+                      n_ty = by_channel[4].size(), n_rot = by_channel[5].size();
+    int curves = 0;
     for (int ch = 0; ch < kChannels; ++ch) {
         if (by_channel[ch].empty()) continue;
         avf::AnimatedProperty ap;
         ap.channel = static_cast<avf::AnimChannel>(ch);
         ap.curve   = avf::PropertyCurve(std::move(by_channel[ch]));
         clip.animated_properties.push_back(std::move(ap));
+        ++curves;
     }
+    AVF_INFO("KeyframeAuthoring",
+             "clip '%s': drained %zu keyframe(s) -> %d curve(s) "
+             "[Opacity=%zu Scale=%zu TranslateX=%zu TranslateY=%zu Rotation=%zu Gain=%zu]",
+             clip.id.c_str(), total, curves, n_op, n_sc, n_tx, n_ty, n_rot, n_gain);
     h->staged_keys.clear();
 }
 

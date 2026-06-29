@@ -18,6 +18,41 @@ import com.example.audio_video_framework_demo.TextStyle
 enum class TrackKind { Video, Text }
 
 /**
+ * A 剪映-style GROUPED Keyframe (demo ADR-0004): one anchor carrying a snapshot of
+ * ALL keyframable channels at that time, so the timeline shows one diamond per
+ * time. The engine expands each into the core's per-channel Property Curves at
+ * add time (avf ADR-0033/0034).
+ *
+ * [atUs] is the clip's keyframe-anchor time — its meaning depends on the clip
+ * kind (see [EditClip.keyframeAnchorAt]):
+ *  - media clip → ABSOLUTE source-time µs (so it sticks to content under
+ *    trim / Speed / Reverse, matching the core's source-time anchoring);
+ *  - still clip (Text / Image / Freeze) → clip-relative TIMELINE-time µs from
+ *    [EditClip.timelineStartUs] (the core evaluates a still's curves in
+ *    clip-relative time).
+ */
+data class ClipKeyframe(
+    val atUs: Long,
+    val scale: Float = 1f,
+    val translateX: Float = 0f,
+    val translateY: Float = 0f,
+    val rotationDeg: Float = 0f,
+    val opacity: Float = 1f,
+)
+
+/** The resolved transform + opacity at a point in time (a Property Curve sample,
+ *  or the clip's static fields when it has no Keyframes). */
+data class XfSnapshot(
+    val scale: Float,
+    val translateX: Float,
+    val translateY: Float,
+    val rotationDeg: Float,
+    val opacity: Float,
+)
+
+private fun lerp(a: Float, b: Float, t: Float): Float = a + (b - a) * t
+
+/**
  * A positioned reference to a segment of a source (CONTEXT "Clip"): a source URI
  * + an in/out trim (source-time) + a position on a track (timeline-time) + a
  * Speed. Timeline duration is derived, except for a still clip (Freeze / Text
@@ -71,7 +106,13 @@ data class EditClip(
      *  draw a selection box that hugs the aspect-fitted picture (ADR-0003). */
     val sourceWidth: Int = 0,
     val sourceHeight: Int = 0,
+    /** 剪映-style GROUPED Keyframes (demo ADR-0004): each anchors a snapshot of the
+     *  Layout transform + opacity. Empty = no animation (the static fields above
+     *  are used verbatim — byte-identical to a clip with no Keyframes). Expanded
+     *  into the core's per-channel Property Curves by the engine at add time. */
+    val keyframes: List<ClipKeyframe> = emptyList(),
 ) {
+    val hasKeyframes: Boolean get() = keyframes.isNotEmpty()
     val isText: Boolean get() = !text.isNullOrEmpty()
     val isImage: Boolean get() = !imageUri.isNullOrEmpty()
     val isFreeze: Boolean get() = !isText && !isImage && stillDurationUs > 0 && sourceUri.isNotEmpty()
@@ -96,11 +137,73 @@ data class EditClip(
 
     val timelineEndUs: Long get() = timelineStartUs + timelineDurationUs
 
+    // --- Keyframes (剪映 关键帧, demo ADR-0004) -----------------------------
+
+    /** Map an absolute timeline playhead to this clip's keyframe-anchor axis:
+     *  ABSOLUTE source-time for a media clip, clip-relative timeline-time for a
+     *  still (see [ClipKeyframe.atUs]). Callers grid-snap [playheadUs] first. */
+    fun keyframeAnchorAt(playheadUs: Long): Long = if (isStill) {
+        (playheadUs - timelineStartUs).coerceAtLeast(0L)
+    } else {
+        val s = if (speed > 0f) speed.toDouble() else 1.0
+        sourceInUs + ((playheadUs - timelineStartUs) * s).toLong()
+    }
+
+    /** Inverse of [keyframeAnchorAt]: the absolute timeline position a keyframe
+     *  anchor maps to, or null if it falls outside the current trim window
+     *  (head/tail-trimmed-out Keyframes are not shown — 剪映 behaviour). */
+    fun keyframeTimelineUs(anchorUs: Long): Long? = if (isStill) {
+        val t = timelineStartUs + anchorUs
+        if (t in timelineStartUs..timelineEndUs) t else null
+    } else {
+        if (anchorUs < sourceInUs || anchorUs > effectiveSourceOutUs) {
+            null
+        } else {
+            val s = if (speed > 0f) speed.toDouble() else 1.0
+            timelineStartUs + ((anchorUs - sourceInUs) / s).toLong()
+        }
+    }
+
+    /** Resolve the transform + opacity at keyframe-anchor [anchorUs] by linear
+     *  interpolation with clamped boundaries — the same rule the core applies to
+     *  a Property Curve (avf ADR-0033). With no Keyframes returns the static
+     *  fields, so a non-animated clip is unchanged. */
+    fun evalAt(anchorUs: Long): XfSnapshot {
+        val ks = keyframes
+        if (ks.isEmpty()) {
+            return XfSnapshot(scale, translateX, translateY, rotationDeg, opacity)
+        }
+        val sorted = ks.sortedBy { it.atUs }
+        val first = sorted.first()
+        if (anchorUs <= first.atUs) return first.toSnapshot()
+        val last = sorted.last()
+        if (anchorUs >= last.atUs) return last.toSnapshot()
+        for (i in 0 until sorted.size - 1) {
+            val a = sorted[i]
+            val b = sorted[i + 1]
+            if (anchorUs in a.atUs..b.atUs) {
+                val span = (b.atUs - a.atUs)
+                val t = if (span <= 0L) 0f else (anchorUs - a.atUs).toFloat() / span.toFloat()
+                return XfSnapshot(
+                    lerp(a.scale, b.scale, t),
+                    lerp(a.translateX, b.translateX, t),
+                    lerp(a.translateY, b.translateY, t),
+                    lerp(a.rotationDeg, b.rotationDeg, t),
+                    lerp(a.opacity, b.opacity, t),
+                )
+            }
+        }
+        return last.toSnapshot()
+    }
+
     companion object {
         /** Fallback clip length when a source duration is not yet known. */
         const val DEFAULT_CLIP_US = 5_000_000L
     }
 }
+
+private fun ClipKeyframe.toSnapshot() =
+    XfSnapshot(scale, translateX, translateY, rotationDeg, opacity)
 
 data class EditTrack(
     val id: String,

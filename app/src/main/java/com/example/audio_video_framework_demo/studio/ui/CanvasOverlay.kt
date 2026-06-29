@@ -92,19 +92,28 @@ fun CanvasTransformOverlay(
     clip: EditClip,
     onIntent: (EditorIntent) -> Unit,
     modifier: Modifier = Modifier,
+    // The pose to show: the clip's static transform, or — for a keyframed clip —
+    // the Property Curve evaluated at the current playhead (demo ADR-0004), so the
+    // box hugs the animated picture and a drag starts from the on-screen pose (no
+    // jump). Defaults keep non-animated callers identical.
+    seedScale: Float = clip.scale,
+    seedTx: Float = clip.translateX,
+    seedTy: Float = clip.translateY,
+    seedRot: Float = clip.rotationDeg,
 ) {
-    var scale by remember(clip.id) { mutableFloatStateOf(clip.scale) }
-    var tx by remember(clip.id) { mutableFloatStateOf(clip.translateX) }
-    var ty by remember(clip.id) { mutableFloatStateOf(clip.translateY) }
-    var rot by remember(clip.id) { mutableFloatStateOf(clip.rotationDeg) }
+    var scale by remember(clip.id) { mutableFloatStateOf(seedScale) }
+    var tx by remember(clip.id) { mutableFloatStateOf(seedTx) }
+    var ty by remember(clip.id) { mutableFloatStateOf(seedTy) }
+    var rot by remember(clip.id) { mutableFloatStateOf(seedRot) }
     var dragging by remember(clip.id) { mutableStateOf(false) }
     var guideX by remember(clip.id) { mutableStateOf(false) }
     var guideY by remember(clip.id) { mutableStateOf(false) }
 
-    // Re-seed from the model when not actively dragging (undo / external commit).
-    LaunchedEffect(clip.scale, clip.translateX, clip.translateY, clip.rotationDeg) {
+    // Re-seed from the resolved pose when not actively dragging (undo / external
+    // commit / playhead moved along an animated curve).
+    LaunchedEffect(seedScale, seedTx, seedTy, seedRot) {
         if (!dragging) {
-            scale = clip.scale; tx = clip.translateX; ty = clip.translateY; rot = clip.rotationDeg
+            scale = seedScale; tx = seedTx; ty = seedTy; rot = seedRot
         }
     }
 

@@ -187,7 +187,31 @@ class TimelineEngine {
         return true
     }
 
-    private fun addClip(e: NativeEditor, trackId: String, c: EditClip): Boolean = when {
+    // Expand a clip's 剪映-style grouped Keyframes into the core's per-channel
+    // Property Curves (demo ADR-0004 / avf ADR-0033). stageKeyframe() buffers
+    // each anchor by channel for the NEXT add*; the native Holder drains them
+    // into the clip's animated_properties. A clip with no Keyframes stages
+    // nothing, so it stays byte-identical to its static fields. [atUs] is already
+    // in the channel's anchor axis (source-time for media, clip-relative timeline
+    // time for stills — see EditClip.keyframeAnchorAt), which is exactly what the
+    // core expects per clip kind.
+    private fun stageKeyframes(e: NativeEditor, c: EditClip) {
+        if (c.keyframes.isEmpty()) return
+        for (k in c.keyframes.sortedBy { it.atUs }) {
+            e.stageKeyframe(NativeEditor.CHANNEL_SCALE, k.atUs, k.scale)
+            e.stageKeyframe(NativeEditor.CHANNEL_TRANSLATE_X, k.atUs, k.translateX)
+            e.stageKeyframe(NativeEditor.CHANNEL_TRANSLATE_Y, k.atUs, k.translateY)
+            e.stageKeyframe(NativeEditor.CHANNEL_ROTATION, k.atUs, k.rotationDeg)
+            e.stageKeyframe(NativeEditor.CHANNEL_OPACITY, k.atUs, k.opacity)
+        }
+    }
+
+    private fun addClip(e: NativeEditor, trackId: String, c: EditClip): Boolean {
+        stageKeyframes(e, c)
+        return addClipInner(e, trackId, c)
+    }
+
+    private fun addClipInner(e: NativeEditor, trackId: String, c: EditClip): Boolean = when {
         c.isText -> e.addTextClip(
             content = c.text!!,
             timelineStartUs = c.timelineStartUs,

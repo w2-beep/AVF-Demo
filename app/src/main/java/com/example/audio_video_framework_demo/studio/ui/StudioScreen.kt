@@ -27,9 +27,11 @@ import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.ContentCut
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Diamond
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.outlined.Diamond
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
@@ -132,12 +134,24 @@ fun StudioScreen(
                                 state.playheadUs < sel.timelineEndUs
                             ) {
                                 val density = LocalDensity.current
+                                // Show the resolved pose at the playhead: static
+                                // fields, or the animated curve sample for a
+                                // keyframed clip (demo ADR-0004) so the box hugs
+                                // the moving picture.
+                                val fps = state.project.projectFps.coerceAtLeast(1)
+                                val frameUs = 1_000_000L / fps
+                                val gridUs = (state.playheadUs / frameUs) * frameUs
+                                val pose = sel.evalAt(sel.keyframeAnchorAt(gridUs))
                                 CanvasTransformOverlay(
                                     paneWidthPx = with(density) { fitW.toPx() },
                                     paneHeightPx = with(density) { fitH.toPx() },
                                     clip = sel,
                                     onIntent = onIntent,
                                     modifier = Modifier.fillMaxSize(),
+                                    seedScale = pose.scale,
+                                    seedTx = pose.translateX,
+                                    seedTy = pose.translateY,
+                                    seedRot = pose.rotationDeg,
                                 )
                             }
                         }
@@ -277,7 +291,40 @@ private fun TransportBar(state: StudioUiState, onIntent: (EditorIntent) -> Unit)
             color = StudioColors.OnSurfaceMuted,
             fontSize = 12.sp,
         )
+        // 剪映: the ◆ keyframe toggle lives on the right of this control row (next
+        // to undo/redo), not in a panel. Enabled only when a clip is selected and
+        // the playhead sits inside it; filled when the playhead is ON a Keyframe.
+        val (kfEnabled, kfOn) = selectedClipKeyframeState(state)
+        Spacer(Modifier.width(4.dp))
+        IconButton(onClick = { onIntent(EditorIntent.ToggleKeyframe) }, enabled = kfEnabled) {
+            Icon(
+                if (kfOn) Icons.Filled.Diamond else Icons.Outlined.Diamond,
+                contentDescription = if (kfOn) "删除关键帧" else "添加关键帧",
+                tint = when {
+                    !kfEnabled -> StudioColors.OnSurfaceMuted.copy(alpha = 0.4f)
+                    kfOn -> StudioColors.Accent
+                    else -> StudioColors.OnSurface
+                },
+            )
+        }
     }
+}
+
+/** (enabled, onKeyframe) for the ◆ button: enabled when a clip is selected and
+ *  the playhead sits inside it; onKeyframe when the grid-snapped playhead lands
+ *  on one of its Keyframes (within half a frame). */
+private fun selectedClipKeyframeState(state: StudioUiState): Pair<Boolean, Boolean> {
+    val clip = state.selectedClip ?: return false to false
+    if (state.playheadUs < clip.timelineStartUs || state.playheadUs >= clip.timelineEndUs) {
+        return false to false
+    }
+    val frameUs = 1_000_000L / state.project.projectFps.coerceAtLeast(1)
+    val gridUs = (state.playheadUs / frameUs) * frameUs
+    val on = clip.keyframes.any { k ->
+        val t = clip.keyframeTimelineUs(k.atUs)
+        t != null && kotlin.math.abs(t - gridUs) <= frameUs / 2 + 1
+    }
+    return true to on
 }
 
 @Composable

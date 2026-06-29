@@ -7,6 +7,7 @@ import androidx.lifecycle.AndroidViewModel
 import com.example.audio_video_framework_demo.shared.AvfLog
 import androidx.lifecycle.viewModelScope
 import com.example.audio_video_framework_demo.studio.engine.TimelineEngine
+import com.example.audio_video_framework_demo.studio.model.ClipKeyframe
 import com.example.audio_video_framework_demo.studio.model.EditClip
 import com.example.audio_video_framework_demo.studio.model.EditProject
 import com.example.audio_video_framework_demo.studio.model.ProjectEdit
@@ -131,6 +132,9 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
                 onTransformLive(intent.scale, intent.translateX, intent.translateY, intent.rotationDeg)
             is EditorIntent.TransformCommit ->
                 onTransformCommit(intent.scale, intent.translateX, intent.translateY, intent.rotationDeg)
+            EditorIntent.ToggleKeyframe -> onToggleKeyframe()
+            EditorIntent.ClearKeyframes -> onClearKeyframes()
+            is EditorIntent.SetOpacitySelected -> onSetOpacity(intent.opacity)
 
             is EditorIntent.Select -> onSelect(intent.clipId)
             is EditorIntent.SelectTool -> _state.update { it.copy(activeTool = intent.toolId) }
@@ -338,10 +342,109 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private fun onTransformCommit(scale: Float, tx: Float, ty: Float, rot: Float) {
-        val id = _state.value.selectedClipId ?: return
-        // Make sure the final value is live even if no live tick streamed it.
-        engine.setClipTransform(id, scale, tx, ty, rot)
-        commitNoRebuild(_state.value.project.apply(ProjectEdit.SetTransform(id, scale, tx, ty, rot)))
+        val clip = selected() ?: return
+        // Keep the dragged pose live regardless of mode: setClipTransform shows it
+        // immediately (for a keyframed clip it momentarily drops the curve, but the
+        // playhead sits on the anchor we're about to write, so the pose matches —
+        // the following Reconcile re-installs the curve with no visible jump).
+        engine.setClipTransform(clip.id, scale, tx, ty, rot)
+        if (clip.hasKeyframes) {
+            // 剪映 auto-keyframe: a transform change while animated writes/updates a
+            // grouped Keyframe at the (grid-snapped) playhead, preserving the
+            // current opacity. Committed via warm Reconcile (cheap re-param).
+            val anchor = clip.keyframeAnchorAt(gridSnap(_state.value.playheadUs))
+            val op = clip.evalAt(anchor).opacity
+            val keys = upsertKeyframe(clip.keyframes, ClipKeyframe(anchor, scale, tx, ty, rot, op))
+            AvfLog.info(TAG, "keyframe AUTO-WRITE(transform) clip=${clip.id} anchor=${anchor}us total=${keys.size}")
+            commit(_state.value.project.apply(ProjectEdit.SetKeyframes(clip.id, keys)))
+        } else {
+            // Static transform: value is already live, persist without a rebuild.
+            commitNoRebuild(_state.value.project.apply(ProjectEdit.SetTransform(clip.id, scale, tx, ty, rot)))
+        }
+    }
+
+    // --- keyframes (剪映 关键帧, demo ADR-0004) ---------------------------
+
+    private fun frameUs(): Long = 1_000_000L / _state.value.project.projectFps.coerceAtLeast(1)
+
+    /** Snap an absolute timeline playhead DOWN to the composition frame grid —
+     *  the frame native actually composites (see [onSelect]'s grid reasoning). */
+    private fun gridSnap(playheadUs: Long): Long {
+        val f = frameUs()
+        return (playheadUs / f) * f
+    }
+
+    /** Index of the Keyframe sitting on the grid-snapped playhead (within half a
+     *  frame), or null. Compared in timeline space so media/still both work. */
+    private fun keyframeIndexAtPlayhead(clip: EditClip, playheadUs: Long): Int? {
+        val f = frameUs()
+        val g = gridSnap(playheadUs)
+        val idx = clip.keyframes.indexOfFirst { k ->
+            val t = clip.keyframeTimelineUs(k.atUs) ?: return@indexOfFirst false
+            kotlin.math.abs(t - g) <= f / 2 + 1
+        }
+        return idx.takeIf { it >= 0 }
+    }
+
+    /** Replace any Keyframe at the same anchor, else insert; keep sorted. */
+    private fun upsertKeyframe(list: List<ClipKeyframe>, k: ClipKeyframe): List<ClipKeyframe> {
+        val tol = (frameUs() / 2 + 1)
+        return (list.filterNot { kotlin.math.abs(it.atUs - k.atUs) <= tol } + k)
+            .sortedBy { it.atUs }
+    }
+
+    private fun onToggleKeyframe() {
+        val clip = selected() ?: run { _state.update { it.copy(message = "先选择片段") }; return }
+        val ph = _state.value.playheadUs
+        if (ph < clip.timelineStartUs || ph >= clip.timelineEndUs) {
+            _state.update { it.copy(message = "把播放头移到该片段内再打关键帧") }
+            return
+        }
+        val existing = keyframeIndexAtPlayhead(clip, ph)
+        if (existing != null) {
+            val keys = clip.keyframes.filterIndexed { i, _ -> i != existing }
+            // Removing the last one returns to a static clip; pin the current pose
+            // so the picture holds instead of snapping back to identity.
+            val staticXf = if (keys.isEmpty())
+                clip.evalAt(clip.keyframeAnchorAt(gridSnap(ph))) else null
+            AvfLog.info(TAG, "keyframe DELETE clip=${clip.id} idx=$existing remaining=${keys.size} ph=${ph}us")
+            commit(_state.value.project.apply(ProjectEdit.SetKeyframes(clip.id, keys, staticXf)))
+        } else {
+            val anchor = clip.keyframeAnchorAt(gridSnap(ph))
+            val s = clip.evalAt(anchor)  // current pose (static fields if first KF)
+            val keys = upsertKeyframe(
+                clip.keyframes,
+                ClipKeyframe(anchor, s.scale, s.translateX, s.translateY, s.rotationDeg, s.opacity),
+            )
+            AvfLog.info(TAG, "keyframe ADD clip=${clip.id} anchor=${anchor}us total=${keys.size} ph=${ph}us")
+            commit(_state.value.project.apply(ProjectEdit.SetKeyframes(clip.id, keys)))
+        }
+    }
+
+    private fun onClearKeyframes() {
+        val clip = selected() ?: return
+        if (!clip.hasKeyframes) return
+        val staticXf = clip.evalAt(clip.keyframeAnchorAt(gridSnap(_state.value.playheadUs)))
+        AvfLog.info(TAG, "keyframe CLEAR clip=${clip.id} was=${clip.keyframes.size}")
+        commit(_state.value.project.apply(ProjectEdit.SetKeyframes(clip.id, emptyList(), staticXf)))
+    }
+
+    private fun onSetOpacity(opacity: Float) {
+        val clip = selected() ?: return
+        val op = opacity.coerceIn(0f, 1f)
+        if (clip.hasKeyframes) {
+            val anchor = clip.keyframeAnchorAt(gridSnap(_state.value.playheadUs))
+            val s = clip.evalAt(anchor)
+            val keys = upsertKeyframe(
+                clip.keyframes,
+                ClipKeyframe(anchor, s.scale, s.translateX, s.translateY, s.rotationDeg, op),
+            )
+            AvfLog.info(TAG, "keyframe AUTO-WRITE(opacity=$op) clip=${clip.id} anchor=${anchor}us total=${keys.size}")
+            commit(_state.value.project.apply(ProjectEdit.SetKeyframes(clip.id, keys)))
+        } else {
+            AvfLog.info(TAG, "static opacity=$op clip=${clip.id}")
+            commit(_state.value.project.apply(ProjectEdit.SetOpacity(clip.id, op)))
+        }
     }
 
     private fun setProject(p: EditProject) {

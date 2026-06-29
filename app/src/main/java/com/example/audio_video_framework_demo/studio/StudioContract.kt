@@ -77,11 +77,24 @@ sealed interface EditorIntent {
     data class TransformLive(
         val scale: Float, val translateX: Float, val translateY: Float, val rotationDeg: Float,
     ) : EditorIntent
-    /** Gesture end: persist the final transform into the immutable timeline +
-     *  one undo entry, WITHOUT a rebuild (the value is already live). */
+    /** Gesture end: persist the final transform. When the selected clip has NO
+     *  Keyframes this writes the static transform WITHOUT a rebuild (the value is
+     *  already live, ADR-0003). When it HAS Keyframes it writes/updates a grouped
+     *  Keyframe at the playhead and warm-Reconciles (demo ADR-0004). One undo. */
     data class TransformCommit(
         val scale: Float, val translateX: Float, val translateY: Float, val rotationDeg: Float,
     ) : EditorIntent
+
+    // --- keyframes (剪映 关键帧, demo ADR-0004) ---
+    /** The ◆ button: add a grouped Keyframe at the playhead (snapshotting the
+     *  current pose) when none sits there, else delete the one at the playhead. */
+    object ToggleKeyframe : EditorIntent
+    /** Remove ALL of the selected clip's Keyframes (pins the last animated pose
+     *  as the static transform so the picture doesn't snap). */
+    object ClearKeyframes : EditorIntent
+    /** Opacity slider commit. With Keyframes → writes/updates the playhead
+     *  Keyframe's opacity; without → sets the clip's static opacity. */
+    data class SetOpacitySelected(val opacity: Float) : EditorIntent
 
     // --- selection / ui-only ---
     data class Select(val clipId: String?) : EditorIntent

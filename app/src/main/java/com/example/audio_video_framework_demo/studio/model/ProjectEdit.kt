@@ -45,6 +45,23 @@ sealed interface ProjectEdit {
         val rotationDeg: Float,
     ) : ProjectEdit
 
+    /** Replace a clip's whole 剪映-style grouped Keyframe list (demo ADR-0004).
+     *  A pure re-parameterisation (Keyframes never change clip timing → no
+     *  repack); committed via a warm Reconcile that expands them into the core's
+     *  per-channel Property Curves. [staticXf] (when non-null) also pins the
+     *  clip's static transform + opacity — used when CLEARING the last Keyframe
+     *  so the picture holds its last animated pose instead of snapping to
+     *  identity. */
+    data class SetKeyframes(
+        val clipId: String,
+        val keyframes: List<ClipKeyframe>,
+        val staticXf: XfSnapshot? = null,
+    ) : ProjectEdit
+
+    /** Set a clip's static opacity (used when the clip has no Keyframes). A pure
+     *  re-parameterisation, no repack. */
+    data class SetOpacity(val clipId: String, val opacity: Float) : ProjectEdit
+
     /** Freeze (定格, CONTEXT "Freeze" / ADR-0032): split the video clip at
      *  [atTimelineUs] and insert a still clip holding the frame at that point for
      *  [freezeDurationUs]. The clip becomes `left | freeze | right`; [freezeClipId]
@@ -68,6 +85,8 @@ fun EditProject.apply(edit: ProjectEdit): EditProject = when (edit) {
     is ProjectEdit.SetSpeed -> applySetSpeed(edit)
     is ProjectEdit.AddText -> applyAddText(edit)
     is ProjectEdit.SetTransform -> applySetTransform(edit)
+    is ProjectEdit.SetKeyframes -> applySetKeyframes(edit)
+    is ProjectEdit.SetOpacity -> applySetOpacity(edit)
     is ProjectEdit.Freeze -> applyFreeze(edit)
 }
 
@@ -239,6 +258,37 @@ private fun EditProject.applySetTransform(edit: ProjectEdit.SetTransform): EditP
         }
     }
     // Pure re-parameterisation: do NOT repack (transform never changes timing).
+    return replaceTrack(track.copy(clips = newClips))
+}
+
+private fun EditProject.applySetKeyframes(edit: ProjectEdit.SetKeyframes): EditProject {
+    val track = trackOf(edit.clipId) ?: return this
+    val newClips = track.clips.map {
+        if (it.id == edit.clipId) {
+            val withKeys = it.copy(keyframes = edit.keyframes.sortedBy { k -> k.atUs })
+            edit.staticXf?.let { xf ->
+                withKeys.copy(
+                    scale = xf.scale,
+                    translateX = xf.translateX,
+                    translateY = xf.translateY,
+                    rotationDeg = xf.rotationDeg,
+                    opacity = xf.opacity,
+                )
+            } ?: withKeys
+        } else {
+            it
+        }
+    }
+    // Keyframes never change clip timing → no repack.
+    return replaceTrack(track.copy(clips = newClips))
+}
+
+private fun EditProject.applySetOpacity(edit: ProjectEdit.SetOpacity): EditProject {
+    val track = trackOf(edit.clipId) ?: return this
+    val op = edit.opacity.coerceIn(0f, 1f)
+    val newClips = track.clips.map {
+        if (it.id == edit.clipId) it.copy(opacity = op) else it
+    }
     return replaceTrack(track.copy(clips = newClips))
 }
 

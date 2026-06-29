@@ -95,6 +95,12 @@ sealed interface EditorIntent {
     /** End the current text editing session (panel closed / 完成 tapped): records
      *  the single undo entry, or drops the draft clip if it was left blank. */
     object TextInputDone : EditorIntent
+    /** Apply a per-glyph entrance animation preset to the text clip currently
+     *  being edited (剪映 文字→动画). [textAnim] == TextAnim() clears it (无). One
+     *  discrete tap = one undo + a warm Reconcile. */
+    data class SetTextAnimSelected(
+        val textAnim: com.example.audio_video_framework_demo.TextAnim,
+    ) : EditorIntent
     object Undo : EditorIntent
     object Redo : EditorIntent
 

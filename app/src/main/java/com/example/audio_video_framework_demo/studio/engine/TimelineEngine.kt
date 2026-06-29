@@ -208,6 +208,10 @@ class TimelineEngine {
 
     private fun addClip(e: NativeEditor, trackId: String, c: EditClip): Boolean {
         stageKeyframes(e, c)
+        // Per-glyph entrance animation (剪映 文字→动画, issue 0038): stage the
+        // clip's TextAnim so the NEXT addTextClip consumes it into text_anim.
+        // No-op for an empty anim (无) → the Text Pass static cache fast path.
+        if (c.text != null) e.stageTextAnim(c.textAnim)
         return addClipInner(e, trackId, c)
     }
 

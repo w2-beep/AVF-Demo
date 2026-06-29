@@ -127,6 +127,7 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
             EditorIntent.TextSessionNew -> onTextSessionNew()
             is EditorIntent.TextInput -> onTextInput(intent.content)
             EditorIntent.TextInputDone -> onTextInputDone()
+            is EditorIntent.SetTextAnimSelected -> onSetTextAnim(intent.textAnim)
             EditorIntent.Undo -> onUndo()
             EditorIntent.Redo -> onRedo()
 
@@ -372,6 +373,18 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
         setProject(p)
         _state.update { it.copy(selectedClipId = id) }
         AvfLog.info(TAG, "text session done clip=$id len=${clip.text.length}")
+    }
+
+    /** Apply a 文字→动画 preset to the text clip the page is currently editing
+     *  (剪映: the 动画 sub-tab acts on the text being edited). Targets the live
+     *  text session clip, falling back to a selected Text Clip; a no-op when
+     *  neither exists. One discrete tap → one undo + a warm Reconcile that stages
+     *  the anim into the core's text_anim (issue 0038). */
+    private fun onSetTextAnim(textAnim: com.example.audio_video_framework_demo.TextAnim) {
+        val id = _state.value.editingTextClipId
+            ?: _state.value.selectedClip?.takeIf { it.isText }?.id
+            ?: return
+        commit(_state.value.project.apply(ProjectEdit.SetTextAnim(id, textAnim)))
     }
 
     /** The rendered px size of [clip]'s text on the current project canvas, or

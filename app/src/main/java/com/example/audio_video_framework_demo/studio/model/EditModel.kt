@@ -1,6 +1,7 @@
 package com.example.audio_video_framework_demo.studio.model
 
 import com.example.audio_video_framework_demo.EffectInstance
+import com.example.audio_video_framework_demo.TextAnim
 import com.example.audio_video_framework_demo.TextStyle
 
 /**
@@ -83,6 +84,12 @@ data class EditClip(
     val textStyle: TextStyle? = null,
     val textSizeFrac: Float = 0.08f,
     val textFillRgba: Long = 0xFFFFFFFFL,
+    /** Per-glyph entrance animation (CONTEXT "TextAnim" / 文字动画, issue 0038):
+     *  the 剪映 文字→动画 presets (打字机/弹入/上落). Empty TextAnim() = 无 (the
+     *  Text Pass takes the ADR-0036 §8 static cache fast path). Staged into the
+     *  clip's text_anim before addTextClip by [TimelineEngine]. NOT 特效/Effect —
+     *  that is the separate Effect Definition concept (see [effects]). */
+    val textAnim: TextAnim = TextAnim(),
     /** Per-clip Effect instances (CONTEXT "Effect"); placeholder UI in v1. */
     val effects: List<EffectInstance> = emptyList(),
     // Layout: normalized destination rectangle [0..1], top-left origin.

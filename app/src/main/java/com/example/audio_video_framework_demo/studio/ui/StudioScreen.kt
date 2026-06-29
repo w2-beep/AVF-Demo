@@ -4,7 +4,10 @@ import android.view.Surface
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
@@ -20,6 +23,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
+import com.example.audio_video_framework_demo.TextAnim
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Redo
@@ -426,6 +430,10 @@ private fun EditPanel(state: StudioUiState, onIntent: (EditorIntent) -> Unit) {
     }
 }
 
+// 剪映 文字面板的子页签：输入 | 动画。动画作用于当前正在编辑的文字 clip。
+private const val TEXT_TAB_INPUT = 0
+private const val TEXT_TAB_ANIM = 1
+
 @Composable
 private fun TextPanel(state: StudioUiState, onIntent: (EditorIntent) -> Unit) {
     PanelContainer {
@@ -437,9 +445,12 @@ private fun TextPanel(state: StudioUiState, onIntent: (EditorIntent) -> Unit) {
         // since a finished clip stays selected, re-entry EDITED it instead of adding
         // a new one — that was the "can't add a 2nd text clip" bug.
         val editingId = state.editingTextClipId
+        // `text` lives at panel scope (not inside the 输入 branch) so it survives a
+        // switch to the 动画 tab and back without losing the in-progress content.
         var text by remember(editingId) {
             mutableStateOf(editingId?.let { state.project.findClip(it) }?.text ?: "")
         }
+        var tab by remember { mutableStateOf(TEXT_TAB_INPUT) }
         // Open a session the moment the panel appears so the text track is built
         // during the panel-open animation; the first keystroke is then a cheap
         // in-place SetText (ADR-0005) rather than a structural reconcile.
@@ -447,28 +458,117 @@ private fun TextPanel(state: StudioUiState, onIntent: (EditorIntent) -> Unit) {
         // Leaving the panel (完成 / tool switched) finalises the session so the
         // typing burst collapses into one undo entry.
         DisposableEffect(Unit) { onDispose { onIntent(EditorIntent.TextInputDone) } }
-        OutlinedTextField(
-            value = text,
-            onValueChange = { text = it; onIntent(EditorIntent.TextInput(it)) },
-            label = { Text("输入文字") },
-            modifier = Modifier.fillMaxWidth(),
-            // 多行:软键盘回车插入换行(singleLine=true 会把 IME 动作变成「完成」,
-            // 吞掉换行)。native Text Pass 支持 \n 换行(ADR-0037)。
-            singleLine = false,
-            minLines = 2,
-            maxLines = 5,
-        )
-        Spacer(Modifier.height(8.dp))
-        // 剪映「新建文本」: finalise the current clip and open a fresh draft so you can
-        // stack multiple text clips without leaving the page.
-        Button(
-            onClick = { onIntent(EditorIntent.TextSessionNew) },
-            modifier = Modifier.fillMaxWidth(),
-        ) {
-            Icon(Icons.Filled.Add, contentDescription = null, modifier = Modifier.size(18.dp))
-            Spacer(Modifier.width(6.dp))
-            Text("新建文本")
+
+        TextTabBar(tab) { tab = it }
+        Spacer(Modifier.height(12.dp))
+
+        when (tab) {
+            TEXT_TAB_ANIM -> TextAnimPicker(state, onIntent)
+            else -> {
+                OutlinedTextField(
+                    value = text,
+                    onValueChange = { text = it; onIntent(EditorIntent.TextInput(it)) },
+                    label = { Text("输入文字") },
+                    modifier = Modifier.fillMaxWidth(),
+                    // 多行:软键盘回车插入换行(singleLine=true 会把 IME 动作变成「完成」,
+                    // 吞掉换行)。native Text Pass 支持 \n 换行(ADR-0037)。
+                    singleLine = false,
+                    minLines = 2,
+                    maxLines = 5,
+                )
+                Spacer(Modifier.height(8.dp))
+                // 剪映「新建文本」: finalise the current clip and open a fresh draft so
+                // you can stack multiple text clips without leaving the page.
+                Button(
+                    onClick = { onIntent(EditorIntent.TextSessionNew) },
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Icon(Icons.Filled.Add, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("新建文本")
+                }
+            }
         }
+    }
+}
+
+@Composable
+private fun TextTabBar(selected: Int, onSelect: (Int) -> Unit) {
+    Row(horizontalArrangement = Arrangement.spacedBy(20.dp)) {
+        TextTab("输入", selected == TEXT_TAB_INPUT) { onSelect(TEXT_TAB_INPUT) }
+        TextTab("动画", selected == TEXT_TAB_ANIM) { onSelect(TEXT_TAB_ANIM) }
+    }
+}
+
+@Composable
+private fun TextTab(label: String, active: Boolean, onClick: () -> Unit) {
+    Text(
+        label,
+        color = if (active) StudioColors.OnSurface else StudioColors.OnSurfaceMuted,
+        fontSize = 15.sp,
+        fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
+        modifier = Modifier.clickable(onClick = onClick),
+    )
+}
+
+/** A 剪映-style entrance-animation preset (CONTEXT "TextAnim"). [anim] is the
+ *  resolved per-glyph animation; equal to TextAnim() for 无. */
+private data class TextAnimItem(val label: String, val anim: TextAnim)
+
+// The few presets the demo built (issue 0038), verbatim from the legacy
+// EditorActivity 逐字动画 list — 无 / 打字机 / 弹入 / 上落, fixed parameters.
+private val TEXT_ANIM_ITEMS: List<TextAnimItem> = listOf(
+    TextAnimItem("无", TextAnim()),
+    TextAnimItem("打字机", TextAnim.Presets.typewriter(staggerMs = 80)),
+    TextAnimItem("弹入", TextAnim.Presets.popIn(staggerMs = 60, durMs = 280)),
+    TextAnimItem("上落", TextAnim.Presets.dropDown(staggerMs = 70, durMs = 320)),
+)
+
+@Composable
+private fun TextAnimPicker(state: StudioUiState, onIntent: (EditorIntent) -> Unit) {
+    // The clip the 动画 tab acts on: the live text session clip, else a selected
+    // Text Clip. Its current textAnim drives which chip reads as selected
+    // (structural equality against each preset's resolved TextAnim).
+    val clip = state.editingTextClipId?.let { state.project.findClip(it) }
+        ?: state.selectedClip?.takeIf { it.isText }
+    val current = clip?.textAnim ?: TextAnim()
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .horizontalScroll(rememberScrollState()),
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        for (item in TEXT_ANIM_ITEMS) {
+            TextAnimChip(
+                label = item.label,
+                selected = current == item.anim,
+                onClick = { onIntent(EditorIntent.SetTextAnimSelected(item.anim)) },
+            )
+        }
+    }
+}
+
+@Composable
+private fun TextAnimChip(label: String, selected: Boolean, onClick: () -> Unit) {
+    Box(
+        Modifier
+            .size(width = 76.dp, height = 56.dp)
+            .clip(RoundedCornerShape(8.dp))
+            .background(if (selected) StudioColors.Accent.copy(alpha = 0.18f) else StudioColors.SurfaceVariant)
+            .border(
+                width = if (selected) 2.dp else 1.dp,
+                color = if (selected) StudioColors.Accent else Color.Transparent,
+                shape = RoundedCornerShape(8.dp),
+            )
+            .clickable(onClick = onClick),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            label,
+            color = if (selected) StudioColors.OnSurface else StudioColors.OnSurfaceMuted,
+            fontSize = 13.sp,
+            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+        )
     }
 }
 

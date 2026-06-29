@@ -50,6 +50,16 @@ sealed interface ProjectEdit {
      *  the still duration is unchanged, so it never alters timing → no repack. */
     data class SetText(val clipId: String, val content: String) : ProjectEdit
 
+    /** Set a Text Clip's per-glyph entrance animation (剪映 文字→动画, CONTEXT
+     *  "TextAnim"). A pure re-parameterisation — the curves never change clip
+     *  timing → no repack; committed via a warm Reconcile that stages the anim
+     *  into the core's text_anim (issue 0038). [textAnim] == TextAnim() clears it
+     *  back to 无 (static cache fast path). */
+    data class SetTextAnim(
+        val clipId: String,
+        val textAnim: com.example.audio_video_framework_demo.TextAnim,
+    ) : ProjectEdit
+
     /** Set a clip's static Layout transform (canvas direct manipulation,
      *  ADR-0003). A pure re-parameterisation: it never moves the clip on the
      *  timeline, so no repack is needed. */
@@ -102,6 +112,7 @@ fun EditProject.apply(edit: ProjectEdit): EditProject = when (edit) {
     is ProjectEdit.SetSpeed -> applySetSpeed(edit)
     is ProjectEdit.AddText -> applyAddText(edit)
     is ProjectEdit.SetText -> applySetText(edit)
+    is ProjectEdit.SetTextAnim -> applySetTextAnim(edit)
     is ProjectEdit.SetTransform -> applySetTransform(edit)
     is ProjectEdit.SetKeyframes -> applySetKeyframes(edit)
     is ProjectEdit.SetOpacity -> applySetOpacity(edit)
@@ -300,6 +311,15 @@ private fun EditProject.applySetText(edit: ProjectEdit.SetText): EditProject {
         if (it.id == edit.clipId) it.copy(text = edit.content) else it
     }
     // Content change never alters timing (still duration is fixed) → no repack.
+    return replaceTrack(track.copy(clips = newClips))
+}
+
+private fun EditProject.applySetTextAnim(edit: ProjectEdit.SetTextAnim): EditProject {
+    val track = trackOf(edit.clipId) ?: return this
+    val newClips = track.clips.map {
+        if (it.id == edit.clipId) it.copy(textAnim = edit.textAnim) else it
+    }
+    // Per-glyph animation never alters clip timing → no repack.
     return replaceTrack(track.copy(clips = newClips))
 }
 

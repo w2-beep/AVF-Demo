@@ -1,5 +1,6 @@
 package com.example.audio_video_framework_demo.studio
 
+import com.example.audio_video_framework_demo.TextAnim
 import com.example.audio_video_framework_demo.studio.model.EditClip
 import com.example.audio_video_framework_demo.studio.model.EditProject
 import com.example.audio_video_framework_demo.studio.model.EditTrack
@@ -7,6 +8,7 @@ import com.example.audio_video_framework_demo.studio.model.ProjectEdit
 import com.example.audio_video_framework_demo.studio.model.TrackKind
 import com.example.audio_video_framework_demo.studio.model.apply
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -155,6 +157,29 @@ class ProjectEditTest {
         )
         // No-op: a Text/still clip has no frame to freeze.
         assertEquals(p, out)
+    }
+
+    @Test
+    fun set_text_anim_sets_per_glyph_animation_without_changing_timing() {
+        var p = projectWith(videoClip("a", 10_000_000))
+        val t = EditClip(id = "t", sourceUri = "", text = "hi", stillDurationUs = 3_000_000, timelineStartUs = 0)
+        p = p.apply(ProjectEdit.AddText(t))
+        val before = p.findClip("t")!!
+        assertTrue(before.textAnim.isEmpty())
+
+        val anim = TextAnim.Presets.popIn()
+        val out = p.apply(ProjectEdit.SetTextAnim("t", anim))
+        val after = out.findClip("t")!!
+        assertEquals(anim, after.textAnim)
+        assertFalse(after.textAnim.isEmpty())
+        // Pure re-parameterisation: timing/placement untouched (no repack).
+        assertEquals(before.timelineStartUs, after.timelineStartUs)
+        assertEquals(before.stillDurationUs, after.stillDurationUs)
+        assertEquals(p.durationUs, out.durationUs)
+
+        // 无 clears it back to the static-cache fast path.
+        val cleared = out.apply(ProjectEdit.SetTextAnim("t", TextAnim())).findClip("t")!!
+        assertTrue(cleared.textAnim.isEmpty())
     }
 
     @Test

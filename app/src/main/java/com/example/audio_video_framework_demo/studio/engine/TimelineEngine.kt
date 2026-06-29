@@ -58,6 +58,40 @@ class TimelineEngine {
         surface = s
     }
 
+    /**
+     * Live-rebind a recreated preview [s] onto the live editor WITHOUT a rebuild
+     * (app background→foreground / media-picker round-trip): the native GL sink
+     * swaps its EGL window surface in place, keeping the Compositor / decoders /
+     * timeline / playhead alive — no timeline reload, no black gap. Returns true
+     * if a live editor absorbed the rebind; false when there is no editor yet
+     * (cold start) or the native rebind failed, so the caller cold-[rebuild]s.
+     */
+    @Synchronized
+    fun rebindSurface(s: Surface): Boolean {
+        surface = s
+        val e = editor ?: return false
+        val ok = e.rebindPreviewSurface(s)
+        if (ok) {
+            editorSurface = s
+            surfaceDirty = false
+        }
+        return ok
+    }
+
+    /**
+     * The preview Surface was destroyed under a live editor (background / picker):
+     * detach the native sink so its render thread stops drawing to the now-dead
+     * window, while keeping the editor / decoders / timeline alive for the
+     * imminent [rebindSurface]. A no-op when there is no live editor.
+     */
+    @Synchronized
+    fun detachSurface() {
+        surface = null
+        val e = editor ?: return
+        e.rebindPreviewSurface(null)
+        surfaceDirty = true
+    }
+
     @Synchronized
     fun setWorkDir(dir: String) {
         workDir = dir
@@ -126,10 +160,12 @@ class TimelineEngine {
         // the cold rebuild path handles (it returns false on an empty project).
         if (project.isEmpty) return rebuild(project, playheadUs)
         // Surface was destroyed+recreated under the live editor (picker round-trip
-        // / resize): a warm reconcile keeps the editor bound to the now-dead
-        // EGLSurface, so its composites render to nothing (black preview) even
-        // though the compositor is fine. Re-bind via a full rebuild. Android may
-        // recycle the same Surface object, so trust [surfaceDirty], not identity.
+        // / resize). The normal recovery is a live [rebindSurface] (no rebuild),
+        // which clears [surfaceDirty] and re-points [editorSurface]; this branch
+        // is the SAFETY NET for when that rebind never happened or failed (a warm
+        // reconcile would otherwise keep the editor bound to the dead EGLSurface →
+        // black preview). Android may recycle the same Surface object, so trust
+        // [surfaceDirty], not identity.
         if (surfaceDirty || surface !== editorSurface) return rebuild(project, playheadUs)
 
         if (!e.clearClips() || !addAll(e, project) || !e.reconcile(playheadUs)) {

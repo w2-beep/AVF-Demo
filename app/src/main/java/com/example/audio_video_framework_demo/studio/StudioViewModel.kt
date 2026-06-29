@@ -87,15 +87,26 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
 
     fun onSurfaceAvailable(surface: Surface) {
         AvfLog.info(TAG, "onSurfaceAvailable")
-        engine.setSurface(surface)
-        // Debounced (not rebuildNow): if an import commit just scheduled a rebuild
-        // too, the two coalesce into ONE rebuild instead of one rebuild tearing
-        // down the other's freshly-prepared editor mid-preroll.
+        // Live-rebind onto the existing editor (app background→foreground / media-
+        // picker round-trip): the native GL sink swaps its EGL window surface in
+        // place — no rebuild, no timeline reload, no black gap. Only when there is
+        // no live editor yet (cold start) do we fall back to a debounced build.
+        if (engine.rebindSurface(surface)) {
+            AvfLog.info(TAG, "onSurfaceAvailable: rebound live editor in place")
+            return
+        }
+        // Cold start: rebindSurface already stashed the surface. Debounced (not
+        // rebuildNow): if an import commit just scheduled a rebuild too, the two
+        // coalesce into ONE rebuild instead of one tearing down the other's
+        // freshly-prepared editor mid-preroll.
         scheduleRebuild()
     }
 
     fun onSurfaceDestroyed() {
-        engine.setSurface(null)
+        // Detach the native sink so its render thread stops drawing to the dead
+        // window; keep the editor / decoders / timeline alive for the imminent
+        // onSurfaceAvailable → rebind.
+        engine.detachSurface()
     }
 
     fun dispatch(intent: EditorIntent) {

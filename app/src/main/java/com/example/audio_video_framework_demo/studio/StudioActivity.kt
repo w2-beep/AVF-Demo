@@ -40,9 +40,16 @@ class StudioActivity : ComponentActivity() {
         picker = MediaSourcePicker(this)
         picker.callback = object : MediaSourcePicker.Callback {
             override fun onPicked(displayName: String, fd: Int) {
-                val path = picker.sourcePath ?: return
                 val asImage = importingImage
                 lifecycleScope.launch {
+                    // An Image Clip decodes LAZILY in the native Image Pass, after
+                    // the picker's fd is gone — so it needs a REAL absolute path,
+                    // not a transient "/proc/self/fd/N". Copy the pick to the app
+                    // cache and use that path. Video opens its fd eagerly, so the
+                    // fd-backed sourcePath is fine.
+                    val path = withContext(Dispatchers.IO) {
+                        if (asImage) picker.materializeToCache("images") else picker.sourcePath
+                    } ?: return@launch
                     val probed = withContext(Dispatchers.IO) {
                         if (asImage) probeImage(path) else probe(path)
                     }

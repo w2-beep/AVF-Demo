@@ -75,6 +75,21 @@ class NativeEditor {
         return nativeSetPreviewSurface(handle, surface)
     }
 
+    /**
+     * Live-rebind the preview surface WITHOUT a teardown/rebuild — call when the
+     * preview SurfaceView's Surface is destroyed + recreated under a prepared
+     * editor (app background→foreground, or a media-picker Activity round-trip).
+     * The native GL sink swaps its EGL window surface in place, keeping the
+     * Compositor / decoders / timeline / playhead alive, so the picture returns
+     * with no black gap and no timeline reload. Pass `null` on the destroy
+     * callback to detach (stop drawing to the dead window) and the new [surface]
+     * on recreate. Before [prepare] it just records the window (== [setPreviewSurface]).
+     */
+    fun rebindPreviewSurface(surface: Surface?): Boolean {
+        check(handle != 0L) { "editor already released" }
+        return nativeRebindPreviewSurface(handle, surface)
+    }
+
     fun addClip(sourceUri: String, effects: List<EffectInstance> = emptyList()): Boolean {
         check(handle != 0L) { "editor already released" }
         return nativeAddClip(handle, sourceUri, effects.toTypedArray())
@@ -525,6 +540,7 @@ class NativeEditor {
     private external fun nativeDestroy(handle: Long)
     private external fun nativeSetListener(handle: Long, listener: Listener?)
     private external fun nativeSetPreviewSurface(handle: Long, surface: Surface?): Boolean
+    private external fun nativeRebindPreviewSurface(handle: Long, surface: Surface?): Boolean
     private external fun nativeAddClip(
         handle: Long, sourceUri: String, effects: Array<EffectInstance>,
     ): Boolean

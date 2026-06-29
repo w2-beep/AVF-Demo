@@ -534,6 +534,46 @@ JNI_FN(jboolean, nativeSetPreviewSurface)(JNIEnv* env, jobject, jlong handle,
     return JNI_TRUE;
 }
 
+// Live-rebind the preview surface on an already-prepared editor (app background→
+// foreground, or a media-picker round-trip): Android destroyed + recreated the
+// SurfaceView's Surface, so the editor's EGL window surface went stale. Unlike
+// nativeSetPreviewSurface this does NOT require a teardown — the GL sink swaps
+// its EGL window surface in place on its render thread, keeping the Compositor /
+// decoders / timeline / playhead alive (no black gap, no timeline reload). Pass
+// a null surface on the destroy callback to detach (stop drawing to a dead
+// window) and the new Surface on recreate.
+//
+// Window lifetime: ANativeWindow_fromSurface() hands us an owned ref. We stash it
+// in the Holder for the editor's lifetime of use and release the previous one;
+// the GL sink's EGLSurface keeps its OWN reference to whichever window it has
+// created a surface against (until the render thread's eglDestroySurface), so
+// dropping our old Holder ref here never frees a window still in use.
+JNI_FN(jboolean, nativeRebindPreviewSurface)(JNIEnv* env, jobject, jlong handle,
+                                             jobject surface) {
+    auto* h = holder_of(handle);
+    if (!h) return JNI_FALSE;
+
+    ANativeWindow* new_win = surface
+        ? ANativeWindow_fromSurface(env, surface)
+        : nullptr;
+
+    auto r = h->editor->rebind_preview_surface(new_win);
+    if (!r) {
+        LOGE("rebind_preview_surface failed: %s", r.error().message().c_str());
+        if (new_win) ANativeWindow_release(new_win);
+        return JNI_FALSE;
+    }
+
+    ANativeWindow* old_win = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(h->win_mu);
+        old_win = h->preview_window;
+        h->preview_window = new_win;
+    }
+    if (old_win) ANativeWindow_release(old_win);
+    return JNI_TRUE;
+}
+
 // Adds one clip with the given uri + effects. P1 only supports one clip;
 // a second call returns NotSupported via the result.
 JNI_FN(jboolean, nativeAddClip)(JNIEnv* env, jobject, jlong handle,

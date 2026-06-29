@@ -60,6 +60,7 @@ class MediaSourcePicker(
     private var pfd: ParcelFileDescriptor? = null
     private var displayName: String? = null
     private var realPath: String? = null
+    private var pickedUri: Uri? = null
 
     /** Open file descriptor of the last picked file, or null if none. */
     val currentFd: Int? get() = pfd?.fd
@@ -88,6 +89,37 @@ class MediaSourcePicker(
     val sourcePath: String? get() = realPath ?: procFdPath
 
     val pickedDisplayName: String? get() = displayName
+
+    /**
+     * Copy the last picked file into the app cache dir and return its REAL
+     * absolute path (e.g. "/data/.../cache/images/photo.jpg"), or null on
+     * failure. Use for consumers that decode LAZILY / later — notably an Image
+     * Clip's native Image Pass (stb_image fopen) — which must NOT be handed a
+     * "/proc/self/fd/N" path: that fd is only valid while this picker's PFD is
+     * open, so by the time the render thread decodes it the fd is gone and the
+     * decode fails (black frame). Re-opens the URI with a fresh InputStream
+     * (independent of the cached PFD's offset/lifetime). Does file IO — call off
+     * the main thread. Never throws.
+     */
+    fun materializeToCache(subdir: String = "imported"): String? {
+        val uri = pickedUri ?: return null
+        val name = sanitizeFileName(displayName ?: "import_${System.currentTimeMillis()}")
+        return try {
+            val dir = java.io.File(host.cacheDir, subdir).apply { mkdirs() }
+            val out = java.io.File(dir, name)
+            host.contentResolver.openInputStream(uri)?.use { ins ->
+                java.io.FileOutputStream(out).use { outs -> ins.copyTo(outs) }
+            } ?: return null
+            out.absolutePath
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun sanitizeFileName(raw: String): String {
+        val cleaned = raw.replace(Regex("[^A-Za-z0-9._-]"), "_").trim('_')
+        return cleaned.ifEmpty { "import_${System.currentTimeMillis()}" }
+    }
 
     private val pickVideo: ActivityResultLauncher<Array<String>> =
         host.registerForActivityResult(
@@ -134,6 +166,7 @@ class MediaSourcePicker(
         pfd = null
         displayName = null
         realPath = null
+        pickedUri = null
     }
 
     override fun onDestroy(owner: LifecycleOwner) {
@@ -146,6 +179,7 @@ class MediaSourcePicker(
             val newPfd = host.contentResolver.openFileDescriptor(uri, "r")
                 ?: return
             pfd = newPfd
+            pickedUri = uri
             displayName = queryDisplayName(uri) ?: uri.lastPathSegment ?: "(unknown)"
             realPath = resolveRealPath(uri)
             callback?.onPicked(displayName!!, newPfd.fd)

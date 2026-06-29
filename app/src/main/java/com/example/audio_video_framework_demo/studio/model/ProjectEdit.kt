@@ -25,6 +25,18 @@ sealed interface ProjectEdit {
      *  gaplessly; Text track positions freely). */
     data class Move(val clipId: String, val toTimelineUs: Long) : ProjectEdit
 
+    /** Move an overlay (still) clip to ANOTHER track at an absolute timeline
+     *  position (剪映 长按换轨, ADR-0005). [targetTrackId] is a concrete track id:
+     *  an existing text lane, or a brand-new lane id minted by the gesture layer
+     *  (created on demand here). No-op if the drop would overlap an existing clip
+     *  on the target lane (a single lane renders one clip at a time). The source
+     *  lane is dropped if it becomes empty and is not the main video track. */
+    data class MoveToTrack(
+        val clipId: String,
+        val targetTrackId: String,
+        val toTimelineUs: Long,
+    ) : ProjectEdit
+
     /** Re-trim a clip. For a still clip the args are treated as the desired
      *  duration range (out-in). */
     data class Trim(val clipId: String, val newSourceInUs: Long, val newSourceOutUs: Long) : ProjectEdit
@@ -33,6 +45,10 @@ sealed interface ProjectEdit {
 
     /** Add a pre-formed Text Clip; placed on a text track at its timelineStart. */
     data class AddText(val clip: EditClip) : ProjectEdit
+
+    /** Set a Text Clip's content (剪映 live 逐字编辑). A pure re-parameterisation:
+     *  the still duration is unchanged, so it never alters timing → no repack. */
+    data class SetText(val clipId: String, val content: String) : ProjectEdit
 
     /** Set a clip's static Layout transform (canvas direct manipulation,
      *  ADR-0003). A pure re-parameterisation: it never moves the clip on the
@@ -81,9 +97,11 @@ fun EditProject.apply(edit: ProjectEdit): EditProject = when (edit) {
     is ProjectEdit.Split -> applySplit(edit)
     is ProjectEdit.Delete -> applyDelete(edit)
     is ProjectEdit.Move -> applyMove(edit)
+    is ProjectEdit.MoveToTrack -> applyMoveToTrack(edit)
     is ProjectEdit.Trim -> applyTrim(edit)
     is ProjectEdit.SetSpeed -> applySetSpeed(edit)
     is ProjectEdit.AddText -> applyAddText(edit)
+    is ProjectEdit.SetText -> applySetText(edit)
     is ProjectEdit.SetTransform -> applySetTransform(edit)
     is ProjectEdit.SetKeyframes -> applySetKeyframes(edit)
     is ProjectEdit.SetOpacity -> applySetOpacity(edit)
@@ -218,6 +236,39 @@ private fun EditProject.applyMove(edit: ProjectEdit.Move): EditProject {
     return replaceTrack(repackedVideo(updated))
 }
 
+private fun EditProject.applyMoveToTrack(edit: ProjectEdit.MoveToTrack): EditProject {
+    val src = trackOf(edit.clipId) ?: return this
+    // Same-track drop folds into a plain Move (free positioning on a text lane).
+    if (src.id == edit.targetTrackId) return applyMove(ProjectEdit.Move(edit.clipId, edit.toTimelineUs))
+    val clip = src.clips.first { it.id == edit.clipId }
+        .copy(timelineStartUs = edit.toTimelineUs.coerceAtLeast(0L))
+    val s = clip.timelineStartUs
+    val e = clip.timelineEndUs
+    val target = tracks.firstOrNull { it.id == edit.targetTrackId }
+    // Reject (no-op) a drop that would overlap an existing clip on the target
+    // lane — a single lane renders one clip at a time (ADR-0005).
+    if (target != null && target.clips.any { it.timelineStartUs < e && s < it.timelineEndUs }) {
+        return this
+    }
+    val srcRemaining = src.copy(clips = src.clips.filterNot { it.id == edit.clipId })
+    val tracksWithoutClip = tracks.map { if (it.id == src.id) srcRemaining else it }
+    val placed = if (target != null) {
+        // Add to the existing target lane.
+        tracksWithoutClip.map {
+            if (it.id == target.id) it.copy(clips = it.clips + clip) else it
+        }
+    } else {
+        // Mint the new lane (kind inferred from the clip; appended = top z, the
+        // same convention as applyAddText).
+        val kind = if (clip.isText) TrackKind.Text else TrackKind.Video
+        tracksWithoutClip + EditTrack(edit.targetTrackId, kind, listOf(clip))
+    }
+    // Drop the source lane if it emptied and is not the main video track.
+    return copy(tracks = placed.filterNot {
+        it.kind == TrackKind.Text && it.clips.isEmpty()
+    })
+}
+
 private fun EditProject.applyTrim(edit: ProjectEdit.Trim): EditProject {
     val track = trackOf(edit.clipId) ?: return this
     val c = track.clips.first { it.id == edit.clipId }
@@ -241,6 +292,15 @@ private fun EditProject.applySetSpeed(edit: ProjectEdit.SetSpeed): EditProject {
         if (it.id == edit.clipId) it.copy(speed = speed, pitchFollow = edit.pitchFollow) else it
     }
     return replaceTrack(repackedVideo(track.copy(clips = newClips)))
+}
+
+private fun EditProject.applySetText(edit: ProjectEdit.SetText): EditProject {
+    val track = trackOf(edit.clipId) ?: return this
+    val newClips = track.clips.map {
+        if (it.id == edit.clipId) it.copy(text = edit.content) else it
+    }
+    // Content change never alters timing (still duration is fixed) → no repack.
+    return replaceTrack(track.copy(clips = newClips))
 }
 
 private fun EditProject.applySetTransform(edit: ProjectEdit.SetTransform): EditProject {

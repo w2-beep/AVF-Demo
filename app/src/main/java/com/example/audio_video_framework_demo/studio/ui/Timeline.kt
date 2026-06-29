@@ -145,18 +145,37 @@ fun Timeline(
 
                         if (moveMode) {
                             var pressed = true
+                            var dragY = 0f  // vertical accumulation for cross-lane (ADR-0005)
                             while (pressed) {
                                 val e = awaitPointerEvent()
-                                val dx = e.calculatePan().x
-                                if (dx != 0f) {
-                                    dragOffsetPx += dx
+                                val pan = e.calculatePan()
+                                if (pan.x != 0f || pan.y != 0f) {
+                                    dragOffsetPx += pan.x
+                                    dragY += pan.y
                                     e.changes.forEach { if (it.positionChanged()) it.consume() }
                                 }
                                 pressed = e.changes.any { it.pressed }
                             }
                             val s = selectedClipState.value
                             if (s != null) {
-                                onIntent(EditorIntent.MoveSelected((s.timelineStartUs + (dragOffsetPx / pxPerUs0).toLong()).coerceAtLeast(0L)))
+                                val newStartUs = (s.timelineStartUs + (dragOffsetPx / pxPerUs0).toLong()).coerceAtLeast(0L)
+                                // 长按换轨 (ADR-0005): only overlay (still) clips cross
+                                // lanes; the main video track stays a gapless spine.
+                                if (s.isStill) {
+                                    val finalY = down.position.y + dragY
+                                    val srcId = tracksState.value.firstOrNull { t -> t.clips.any { it.id == s.id } }?.id
+                                    val drop = resolveDrop(finalY, textTop, textRowPx, textTracksState.value)
+                                    when {
+                                        drop.newLane ->
+                                            onIntent(EditorIntent.MoveClipToTrack(s.id, null, newStartUs))
+                                        drop.trackId != null && drop.trackId != srcId ->
+                                            onIntent(EditorIntent.MoveClipToTrack(s.id, drop.trackId, newStartUs))
+                                        else ->
+                                            onIntent(EditorIntent.MoveSelected(newStartUs))
+                                    }
+                                } else {
+                                    onIntent(EditorIntent.MoveSelected(newStartUs))
+                                }
                             }
                             dragOffsetPx = 0f
                         } else {
@@ -333,6 +352,26 @@ private fun commitRightTrim(clip: EditClip, dxPx: Float, pxPerUs: Float, onInten
         val newOut = clip.effectiveSourceOutUs + (dxTimelineUs * clip.speed).toLong()
         onIntent(EditorIntent.TrimSelected(clip.sourceInUs, newOut.coerceAtLeast(clip.sourceInUs + 100_000L)))
     }
+}
+
+/** Where a long-press cross-lane drag (ADR-0005) lands: an existing text lane,
+ *  a brand-new lane (dropped below all lanes), or neither ([trackId] null +
+ *  [newLane] false → keep the source lane, a plain horizontal move). */
+private data class DropTarget(val trackId: String?, val newLane: Boolean)
+
+private fun resolveDrop(
+    y: Float,
+    textTop: Float,
+    textRowPx: Float,
+    textTracks: List<EditTrack>,
+): DropTarget {
+    textTracks.forEachIndexed { i, tt ->
+        val top = textTop + i * (textRowPx + 2f)
+        if (y in top..(top + textRowPx)) return DropTarget(tt.id, false)
+    }
+    // Below the last text lane → a new lane; above the text region → same lane.
+    val lastBottom = textTop + textTracks.size * (textRowPx + 2f)
+    return if (y > lastBottom) DropTarget(null, true) else DropTarget(null, false)
 }
 
 private fun hitTest(

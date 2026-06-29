@@ -33,6 +33,10 @@ data class StudioUiState(
     val isRebuilding: Boolean = false,
     /** Bottom-sheet tool id currently open (null = closed). */
     val activeTool: String? = null,
+    /** Clip id the live text session is bound to (the selected clip being edited,
+     *  or the fresh draft). The text field keys on THIS (not the selection) so
+     *  「新建文本」 reliably clears the field for the next clip. null = no session. */
+    val editingTextClipId: String? = null,
     /** Timeline zoom (CapCut px-per-second). */
     val pxPerSecond: Float = 80f,
     val canUndo: Boolean = false,
@@ -60,9 +64,37 @@ sealed interface EditorIntent {
     object DeleteSelected : EditorIntent
     object DuplicateSelected : EditorIntent
     data class MoveSelected(val toTimelineUs: Long) : EditorIntent
+    /** 长按换轨 (ADR-0005): move an overlay clip to another lane at an absolute
+     *  timeline position. [targetTrackId] = null requests a NEW lane (the
+     *  ViewModel mints a concrete id). A drop overlapping the target lane is a
+     *  no-op. Released-on-drop only (one reconcile), like [MoveSelected]. */
+    data class MoveClipToTrack(
+        val clipId: String,
+        val targetTrackId: String?,
+        val toTimelineUs: Long,
+    ) : EditorIntent
     data class TrimSelected(val newSourceInUs: Long, val newSourceOutUs: Long) : EditorIntent
     data class SetSpeedSelected(val speed: Float, val pitchFollow: Boolean) : EditorIntent
     data class AddText(val text: String) : EditorIntent
+    /** Open the text editing session BEFORE the first keystroke (text panel just
+     *  appeared). Pre-builds the (empty) Text Clip + its track now so the
+     *  structural reconcile (track count change, ~hundreds of ms: new VideoTrack
+     *  open + pump warm) is paid while the panel animates in — the user's first
+     *  keystroke is then a cheap in-place SetText instead of a full rebuild. */
+    object TextSessionStart : EditorIntent
+    /** 剪映「新建文本」: finalise the current text clip (keeping it if non-blank) and
+     *  immediately open a fresh draft, WITHOUT leaving the text page. Lets you stack
+     *  multiple text clips; works even when the just-finished clip is still selected
+     *  (which otherwise routes [TextSessionStart] into an EDIT of that clip). */
+    object TextSessionNew : EditorIntent
+    /** Live per-keystroke text edit (剪映 输入即显示). Starts/continues an editing
+     *  session: creates a Text Clip on the first keystroke (or edits the selected
+     *  one), live-updates its content via a debounced warm Reconcile, and
+     *  coalesces the whole session into ONE undo entry (closed by [TextInputDone]). */
+    data class TextInput(val content: String) : EditorIntent
+    /** End the current text editing session (panel closed / 完成 tapped): records
+     *  the single undo entry, or drops the draft clip if it was left blank. */
+    object TextInputDone : EditorIntent
     object Undo : EditorIntent
     object Redo : EditorIntent
 

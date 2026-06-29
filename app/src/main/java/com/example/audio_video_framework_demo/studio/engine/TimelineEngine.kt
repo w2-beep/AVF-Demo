@@ -212,8 +212,13 @@ class TimelineEngine {
     }
 
     private fun addClipInner(e: NativeEditor, trackId: String, c: EditClip): Boolean = when {
-        c.isText -> e.addTextClip(
-            content = c.text!!,
+        // A Text Clip is identified by a non-null [text] — INCLUDING an empty
+        // draft (text == "") pre-built when the text panel opens. `isText`
+        // requires non-empty content (UI semantics), so routing on it here would
+        // misclassify the empty draft as a video clip and hand native an
+        // undecodable empty-source clip (VideoTrack::open → "no source set").
+        c.text != null -> e.addTextClip(
+            content = c.text,
             timelineStartUs = c.timelineStartUs,
             durationUs = c.stillDurationUs,
             trackId = trackId,

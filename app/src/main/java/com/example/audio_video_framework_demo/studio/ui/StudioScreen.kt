@@ -7,6 +7,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -14,6 +15,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -44,6 +46,7 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -83,12 +86,13 @@ fun StudioScreen(
         containerColor = StudioColors.Background,
         snackbarHost = { SnackbarHost(snackbar) },
     ) { padding ->
-        Column(
+        Box(
             Modifier
                 .fillMaxSize()
                 .padding(padding)
                 .background(StudioColors.Background),
         ) {
+        Column(Modifier.fillMaxSize()) {
             TopBar(
                 exporting = state.exporting,
                 canExport = state.hasContent && !state.exporting,
@@ -176,7 +180,6 @@ fun StudioScreen(
                 )
             }
 
-            ToolPanel(state, onIntent)
             BottomToolbar(state, onIntent)
 
             if (state.exporting) {
@@ -186,6 +189,14 @@ fun StudioScreen(
                     color = StudioColors.Accent,
                 )
             }
+        }
+        // 剪映-style floating tool page (ADR-0005 UX): the active tool renders as its
+        // own bottom layer OVER the content — covering the toolbar but NOT reflowing
+        // the column — so opening a tool no longer compresses the preview ("顶到上面").
+        // The header 完成 dismisses back to the toolbar.
+        if (state.activeTool != null) {
+            ToolOverlay(state, onIntent)
+        }
         }
     }
 }
@@ -361,13 +372,45 @@ private fun BottomToolbar(state: StudioUiState, onIntent: (EditorIntent) -> Unit
 }
 
 @Composable
-private fun ToolPanel(state: StudioUiState, onIntent: (EditorIntent) -> Unit) {
-    when (state.activeTool) {
-        StudioTools.EDIT -> EditPanel(state, onIntent)
-        StudioTools.TEXT -> TextPanel(onIntent)
-        StudioTools.SPEED -> SpeedPanel(state, onIntent)
-        StudioTools.EFFECT, StudioTools.TRANSITION, StudioTools.RATIO -> PlaceholderPanel(state.activeTool!!)
-        else -> {}
+private fun BoxScope.ToolOverlay(state: StudioUiState, onIntent: (EditorIntent) -> Unit) {
+    val toolId = state.activeTool ?: return
+    val label = StudioTools.all.firstOrNull { it.id == toolId }?.label ?: ""
+    Column(
+        Modifier
+            .align(Alignment.BottomCenter)
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp))
+            .background(StudioColors.Surface)
+            // Rise above the soft keyboard so the text field stays visible while typing.
+            .imePadding(),
+    ) {
+        // Header: tool title + 完成. 完成 just closes the tool; for TEXT the panel's
+        // DisposableEffect finalises the typing burst as it leaves composition.
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .padding(start = 16.dp, end = 8.dp, top = 8.dp, bottom = 2.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(label, color = StudioColors.OnSurface, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+            Spacer(Modifier.weight(1f))
+            Text(
+                "完成",
+                color = StudioColors.Accent,
+                fontSize = 15.sp,
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(8.dp))
+                    .clickable { onIntent(EditorIntent.SelectTool(null)) }
+                    .padding(horizontal = 12.dp, vertical = 6.dp),
+            )
+        }
+        when (toolId) {
+            StudioTools.EDIT -> EditPanel(state, onIntent)
+            StudioTools.TEXT -> TextPanel(state, onIntent)
+            StudioTools.SPEED -> SpeedPanel(state, onIntent)
+            StudioTools.EFFECT, StudioTools.TRANSITION, StudioTools.RATIO -> PlaceholderPanel(toolId)
+        }
     }
 }
 
@@ -384,12 +427,29 @@ private fun EditPanel(state: StudioUiState, onIntent: (EditorIntent) -> Unit) {
 }
 
 @Composable
-private fun TextPanel(onIntent: (EditorIntent) -> Unit) {
+private fun TextPanel(state: StudioUiState, onIntent: (EditorIntent) -> Unit) {
     PanelContainer {
-        var text by remember { mutableStateOf("") }
+        // 剪映 输入即显示: bind the field to the ACTIVE session's clip (the selected
+        // clip being edited, or a fresh draft) — not the selection — and stream every
+        // keystroke to the live session so the picture updates as you type. Keying on
+        // the session clip id means 「新建文本」 (which mints a new draft id) reliably
+        // clears the field for the next clip. The old code keyed on the selection;
+        // since a finished clip stays selected, re-entry EDITED it instead of adding
+        // a new one — that was the "can't add a 2nd text clip" bug.
+        val editingId = state.editingTextClipId
+        var text by remember(editingId) {
+            mutableStateOf(editingId?.let { state.project.findClip(it) }?.text ?: "")
+        }
+        // Open a session the moment the panel appears so the text track is built
+        // during the panel-open animation; the first keystroke is then a cheap
+        // in-place SetText (ADR-0005) rather than a structural reconcile.
+        LaunchedEffect(Unit) { onIntent(EditorIntent.TextSessionStart) }
+        // Leaving the panel (完成 / tool switched) finalises the session so the
+        // typing burst collapses into one undo entry.
+        DisposableEffect(Unit) { onDispose { onIntent(EditorIntent.TextInputDone) } }
         OutlinedTextField(
             value = text,
-            onValueChange = { text = it },
+            onValueChange = { text = it; onIntent(EditorIntent.TextInput(it)) },
             label = { Text("输入文字") },
             modifier = Modifier.fillMaxWidth(),
             // 多行:软键盘回车插入换行(singleLine=true 会把 IME 动作变成「完成」,
@@ -399,10 +459,16 @@ private fun TextPanel(onIntent: (EditorIntent) -> Unit) {
             maxLines = 5,
         )
         Spacer(Modifier.height(8.dp))
+        // 剪映「新建文本」: finalise the current clip and open a fresh draft so you can
+        // stack multiple text clips without leaving the page.
         Button(
-            onClick = { if (text.isNotBlank()) { onIntent(EditorIntent.AddText(text)); text = "" } },
+            onClick = { onIntent(EditorIntent.TextSessionNew) },
             modifier = Modifier.fillMaxWidth(),
-        ) { Text("添加文字") }
+        ) {
+            Icon(Icons.Filled.Add, contentDescription = null, modifier = Modifier.size(18.dp))
+            Spacer(Modifier.width(6.dp))
+            Text("新建文本")
+        }
     }
 }
 

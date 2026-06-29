@@ -11,6 +11,7 @@ import com.example.audio_video_framework_demo.studio.model.ClipKeyframe
 import com.example.audio_video_framework_demo.studio.model.EditClip
 import com.example.audio_video_framework_demo.studio.model.EditProject
 import com.example.audio_video_framework_demo.studio.model.ProjectEdit
+import com.example.audio_video_framework_demo.studio.model.TrackKind
 import com.example.audio_video_framework_demo.studio.model.apply
 import com.example.audio_video_framework_demo.studio.model.mapClip
 import kotlinx.coroutines.Dispatchers
@@ -118,9 +119,14 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
             EditorIntent.DeleteSelected -> onDelete()
             EditorIntent.DuplicateSelected -> onDuplicate()
             is EditorIntent.MoveSelected -> selected()?.let { commit(_state.value.project.apply(ProjectEdit.Move(it.id, intent.toTimelineUs))) }
+            is EditorIntent.MoveClipToTrack -> onMoveClipToTrack(intent)
             is EditorIntent.TrimSelected -> selected()?.let { commit(_state.value.project.apply(ProjectEdit.Trim(it.id, intent.newSourceInUs, intent.newSourceOutUs))) }
             is EditorIntent.SetSpeedSelected -> selected()?.let { commit(_state.value.project.apply(ProjectEdit.SetSpeed(it.id, intent.speed, intent.pitchFollow))) }
             is EditorIntent.AddText -> onAddText(intent.text)
+            EditorIntent.TextSessionStart -> onTextSessionStart()
+            EditorIntent.TextSessionNew -> onTextSessionNew()
+            is EditorIntent.TextInput -> onTextInput(intent.content)
+            EditorIntent.TextInputDone -> onTextInputDone()
             EditorIntent.Undo -> onUndo()
             EditorIntent.Redo -> onRedo()
 
@@ -229,25 +235,143 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
         commit(_state.value.project.apply(ProjectEdit.Import(listOf(copy))))
     }
 
+    /** A fresh Text Clip at [atUs] with the demo's default style/placement. */
+    private fun newTextClip(id: String, content: String, atUs: Long) = EditClip(
+        id = id,
+        sourceUri = "",
+        text = content,
+        stillDurationUs = DEFAULT_TEXT_US,
+        timelineStartUs = atUs,
+        textSizeFrac = 0.08f,
+        textFillRgba = 0xFFFFFFFFL,
+        dstY = 0.78f,
+        dstH = 0.18f,
+    )
+
+    /** 长按换轨 (ADR-0005): commit a cross-track move. A null target mints a fresh
+     *  text lane id (avoiding collisions) so the reducer/engine see a concrete id
+     *  and the new lane is created in place. */
+    private fun onMoveClipToTrack(intent: EditorIntent.MoveClipToTrack) {
+        val p = _state.value.project
+        if (p.findClip(intent.clipId) == null) return
+        val targetId = intent.targetTrackId ?: run {
+            val existing = p.tracks.map { it.id }.toSet()
+            var n = p.tracks.count { it.kind == TrackKind.Text }
+            var id = EditProject.TEXT_TRACK_PREFIX + n
+            while (id in existing) { n++; id = EditProject.TEXT_TRACK_PREFIX + n }
+            id
+        }
+        commit(p.apply(ProjectEdit.MoveToTrack(intent.clipId, targetId, intent.toTimelineUs)))
+    }
+
     private fun onAddText(text: String) {
         val st = _state.value
-        var clip = EditClip(
-            id = nextClipId(),
-            sourceUri = "",
-            text = text,
-            stillDurationUs = DEFAULT_TEXT_US,
-            timelineStartUs = st.playheadUs,
-            textSizeFrac = 0.08f,
-            textFillRgba = 0xFFFFFFFFL,
-            dstY = 0.78f,
-            dstH = 0.18f,
-        )
+        var clip = newTextClip(nextClipId(), text, st.playheadUs)
         // Best-effort: measure the rendered text box so the canvas selection box
         // hugs it (ADR-0003 demo Phase 2). Null when no editor/font yet — onSelect
         // backfills lazily after the next rebuild.
         measureTextDims(clip)?.let { (w, h) -> clip = clip.copy(sourceWidth = w, sourceHeight = h) }
         textTrackPlaced = true
         commit(st.project.apply(ProjectEdit.AddText(clip)))
+    }
+
+    // --- live text editing session (剪映 输入即显示, demo step 1) -----------
+    // The text panel streams every keystroke here so the picture updates as you
+    // type (a debounced warm Reconcile re-renders the Text Pass; its Glyph Atlas
+    // survives the in-place reconcile, so only the just-typed glyph costs MSDF).
+    // [textSessionBase] snapshots the project at session start so the whole burst
+    // of keystrokes collapses into ONE undo entry on [onTextInputDone].
+    private var textSessionClipId: String? = null
+    private var textSessionBase: EditProject? = null
+    // Diagnostic: did the session start by ADDING a new text clip (structural,
+    // track-count change) vs editing a selected one? Lets the timing logs tell
+    // "first-char cost = build text track" apart from "= MSDF".
+    private var textSessionWasAdd: Boolean = false
+
+    /** Pre-open the text session when the panel appears (before any keystroke):
+     *  create the draft Text Clip + its lane in the HOST project so the session
+     *  is ready, but do NOT rebuild yet. The track lands in native on the first
+     *  keystroke via the now-cheap additive reconcile (ADR-0005). The old design
+     *  rebuilt here to hide the ~237ms structural rebuild behind the panel-open
+     *  animation, but additive track-add removed that cost — and rebuilding while
+     *  the panel-open layout churns the preview Surface tore the editor down
+     *  (set_preview_surface 0x0 → "preview rebuild failed"). No-op if a session is
+     *  already open. */
+    private fun onTextSessionStart() {
+        if (textSessionClipId != null) return
+        startTextSession("")
+    }
+
+    /** 剪映「新建文本」: finalise whatever the page is currently on (keeping it if
+     *  non-blank, dropping a blank draft) and open a fresh draft. Crucially this
+     *  CLEARS the selection before [startTextSession] so it can't fall into the
+     *  EDIT branch on the just-finished clip — which is exactly what blocked adding
+     *  a 2nd text clip (the finished clip stays selected → re-entry edited it). */
+    private fun onTextSessionNew() {
+        onTextInputDone()
+        _state.update { it.copy(selectedClipId = null) }
+        startTextSession("")
+    }
+
+    private fun onTextInput(content: String) {
+        val firstOfSession = textSessionClipId == null
+        val targetId = textSessionClipId ?: startTextSession(content)
+        // Live content update (no undo push); the debounced Reconcile shows it.
+        setProject(_state.value.project.apply(ProjectEdit.SetText(targetId, content)))
+        AvfLog.info(TAG, "[txt] keystroke len=${content.length} firstOfSession=$firstOfSession " +
+            "structuralAdd=${firstOfSession && textSessionWasAdd}")
+        scheduleRebuild()
+    }
+
+    /** Open a text editing session and return the clip it targets: the selected
+     *  Text Clip if one is selected (edit), else a freshly created draft at the
+     *  playhead (create). The draft is NOT pushed onto undo and NOT auto-selected,
+     *  so the live TextField stays stable while typing. */
+    private fun startTextSession(content: String): String {
+        textSessionBase = _state.value.project
+        val sel = _state.value.selectedClip?.takeIf { it.isText }
+        val id = if (sel != null) {
+            textSessionWasAdd = false
+            sel.id
+        } else {
+            val clip = newTextClip(nextClipId(), content, _state.value.playheadUs)
+            textTrackPlaced = true
+            textSessionWasAdd = true
+            setProject(_state.value.project.apply(ProjectEdit.AddText(clip)))
+            clip.id
+        }
+        textSessionClipId = id
+        // Surface the session target so the text field binds to it (not the
+        // selection); lets 「新建文本」 swap the field over to the new draft.
+        _state.update { it.copy(editingTextClipId = id) }
+        return id
+    }
+
+    private fun onTextInputDone() {
+        val id = textSessionClipId ?: return
+        val base = textSessionBase
+        textSessionClipId = null
+        textSessionBase = null
+        _state.update { it.copy(editingTextClipId = null) }
+        val clip = _state.value.project.findClip(id)
+        if (clip == null || clip.text.isNullOrBlank()) {
+            // Empty draft / cleared text: cancel back to the session base so a blank
+            // clip never lingers, and no undo entry is recorded.
+            base?.let { setProject(it); scheduleRebuild() }
+            return
+        }
+        // Coalesce the whole typing burst into ONE undo entry (base -> final).
+        if (base != null) {
+            undoStack.addLast(base)
+            if (undoStack.size > MAX_HISTORY) undoStack.removeFirst()
+            redoStack.clear()
+        }
+        // Select the finished clip and backfill its measured box for the canvas.
+        var p = _state.value.project
+        measureTextDims(clip)?.let { (w, h) -> p = p.mapClip(id) { it.copy(sourceWidth = w, sourceHeight = h) } }
+        setProject(p)
+        _state.update { it.copy(selectedClipId = id) }
+        AvfLog.info(TAG, "text session done clip=$id len=${clip.text.length}")
     }
 
     /** The rendered px size of [clip]'s text on the current project canvas, or
@@ -547,8 +671,10 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
         // Timeline Reconcile (ADR-0002 demo): warm-apply the committed edit in
         // place when an editor is live (keeps surface / EGL / playhead), falling
         // back to a full release+rebuild for cold start / empty / failure.
+        val t0 = SystemClock.uptimeMillis()
         val ok = withContext(Dispatchers.Default) { engine.reconcile(st.project, st.playheadUs) }
-        AvfLog.info(TAG, "rebuildNow done ok=$ok")
+        val elapsed = SystemClock.uptimeMillis() - t0
+        AvfLog.info(TAG, "[txt] rebuildNow done ok=$ok reconcileMs=$elapsed tracks=${st.project.tracks.size} clips=${st.project.allClips.size}")
         // Clear the spinner as soon as the rebuild settles: prepare() has already
         // presented the new editor's first frame to the surface by the time it
         // returns ok, so there is no black-frame gap. We must NOT wait for the
@@ -596,8 +722,10 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
         super.onCleared()
     }
 
+    // Noto Sans SC covers Latin+CJK in one face; the single-font shaper (no v1
+    // fallback cascade, ADR-0036) then renders 中文 without tofu.
     private fun loadFontOrNull(app: Application): ByteArray? = try {
-        app.assets.open("fonts/Roboto-Regular.ttf").use { it.readBytes() }
+        app.assets.open("fonts/NotoSansSC-Regular.ttf").use { it.readBytes() }
     } catch (_: Exception) {
         null
     }

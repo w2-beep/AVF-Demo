@@ -42,6 +42,10 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
+            // Sign the release build with the debug keystore so we can install &
+            // measure an optimized (-O2) native build on-device without a real
+            // release keystore. NOT for distribution.
+            signingConfig = signingConfigs.getByName("debug")
         }
     }
     compileOptions {

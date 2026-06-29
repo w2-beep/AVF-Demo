@@ -12,6 +12,10 @@ data class ImportSource(
     val displayName: String,
     val width: Int = 0,
     val height: Int = 0,
+    /** True when [path] is an image FILE: import as an Image Clip (CONTEXT
+     *  "Image Clip") — a still on the main track holding the decoded picture for
+     *  [durationUs] — rather than a streaming video clip. */
+    val isImage: Boolean = false,
 )
 
 /**

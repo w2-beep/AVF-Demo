@@ -1,5 +1,6 @@
 package com.example.audio_video_framework_demo.studio
 
+import android.graphics.BitmapFactory
 import android.media.MediaMetadataRetriever
 import android.os.Bundle
 import androidx.activity.ComponentActivity
@@ -27,6 +28,11 @@ class StudioActivity : ComponentActivity() {
     private val vm: StudioViewModel by viewModels()
     private lateinit var picker: MediaSourcePicker
 
+    // Set just before launching the picker so onPicked knows whether the chosen
+    // file is an image (→ Image Clip) or a video. The two import flows differ
+    // only in how the file is probed and which clip kind the ViewModel builds.
+    private var importingImage = false
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         LogSinkInstaller.install(this, silentIfDenied = true)
@@ -35,8 +41,11 @@ class StudioActivity : ComponentActivity() {
         picker.callback = object : MediaSourcePicker.Callback {
             override fun onPicked(displayName: String, fd: Int) {
                 val path = picker.sourcePath ?: return
+                val asImage = importingImage
                 lifecycleScope.launch {
-                    val probed = withContext(Dispatchers.IO) { probe(path) }
+                    val probed = withContext(Dispatchers.IO) {
+                        if (asImage) probeImage(path) else probe(path)
+                    }
                     vm.dispatch(
                         EditorIntent.Import(
                             listOf(
@@ -46,6 +55,7 @@ class StudioActivity : ComponentActivity() {
                                     displayName = displayName,
                                     width = probed.width,
                                     height = probed.height,
+                                    isImage = asImage,
                                 ),
                             ),
                         ),
@@ -63,8 +73,13 @@ class StudioActivity : ComponentActivity() {
                     onSurfaceAvailable = vm::onSurfaceAvailable,
                     onSurfaceDestroyed = vm::onSurfaceDestroyed,
                     onImportClick = {
+                        importingImage = false
                         picker.requestRuntimePermissionsIfNeeded()
                         picker.launchBrowse()
+                    },
+                    onImportImageClick = {
+                        importingImage = true
+                        picker.launchBrowse(arrayOf("image/*"))
                     },
                     onBack = { finish() },
                 )
@@ -73,6 +88,19 @@ class StudioActivity : ComponentActivity() {
     }
 
     private data class Probed(val durationUs: Long, val width: Int, val height: Int)
+
+    /** Bounds-only decode of an image's pixel dimensions (no full bitmap). The
+     *  duration is left unset — an Image Clip's hold duration is a ViewModel
+     *  default, not a property of the file. */
+    private fun probeImage(path: String): Probed {
+        return try {
+            val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeFile(path, opts)
+            Probed(-1L, opts.outWidth.coerceAtLeast(0), opts.outHeight.coerceAtLeast(0))
+        } catch (_: Exception) {
+            Probed(-1L, 0, 0)
+        }
+    }
 
     private fun probe(path: String): Probed {
         val mmr = MediaMetadataRetriever()

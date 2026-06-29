@@ -28,11 +28,33 @@ class TimelineEngine {
 
     private var editor: NativeEditor? = null
     private var surface: Surface? = null
+    // The exact Surface the live [editor] was bound to (in [rebuild] via
+    // setPreviewSurface). A warm [reconcile] keeps the editor's EGL/surface, so
+    // if the preview SurfaceView was destroyed + recreated (e.g. the media
+    // picker Activity round-trip, or a preview resize) the host hands us a NEW
+    // Surface object. Reconciling onto it would leave the editor rendering to
+    // the dead Surface — a black preview while the compositor keeps producing
+    // correct frames. Tracking it lets [reconcile] force a full [rebuild] (which
+    // re-binds via setPreviewSurface) whenever the Surface identity changed.
+    private var editorSurface: Surface? = null
+    // Set when the preview Surface is destroyed under a live editor. Android
+    // often RECYCLES the same Surface object across a destroy→recreate (e.g. the
+    // media-picker Activity round-trip), so object identity alone can't detect
+    // that the editor's EGLSurface went stale. This flag survives the recreate
+    // and forces the next [reconcile] down the full [rebuild] path, which
+    // re-binds a fresh EGLSurface via setPreviewSurface. Without it a warm
+    // reconcile keeps rendering into the dead Surface — a black preview while
+    // the compositor still produces correct frames.
+    private var surfaceDirty = false
     private var workDir: String? = null
     private var fontBytes: ByteArray? = null
 
     @Synchronized
     fun setSurface(s: Surface?) {
+        // A destroy (s == null) under a live editor invalidates its EGLSurface;
+        // remember it so the next reconcile rebinds even if Android hands back
+        // the same Surface object on recreate.
+        if (s == null && editor != null) surfaceDirty = true
         surface = s
     }
 
@@ -81,6 +103,8 @@ class TimelineEngine {
 
         if (!e.prepare()) { e.release(); return false }
         editor = e
+        editorSurface = s
+        surfaceDirty = false
         if (playheadUs > 0) e.seek(playheadUs / 1000L, interactive = false)
         return true
     }
@@ -101,6 +125,12 @@ class TimelineEngine {
         // reconcile); an empty project means the user deleted everything, which
         // the cold rebuild path handles (it returns false on an empty project).
         if (project.isEmpty) return rebuild(project, playheadUs)
+        // Surface was destroyed+recreated under the live editor (picker round-trip
+        // / resize): a warm reconcile keeps the editor bound to the now-dead
+        // EGLSurface, so its composites render to nothing (black preview) even
+        // though the compositor is fine. Re-bind via a full rebuild. Android may
+        // recycle the same Surface object, so trust [surfaceDirty], not identity.
+        if (surfaceDirty || surface !== editorSurface) return rebuild(project, playheadUs)
 
         if (!e.clearClips() || !addAll(e, project) || !e.reconcile(playheadUs)) {
             // Half-applied or unsupported edit — start clean from a full rebuild.
@@ -131,6 +161,20 @@ class TimelineEngine {
             fillRgba = c.textFillRgba,
             dstX = c.dstX, dstY = c.dstY, dstW = c.dstW, dstH = c.dstH,
             style = c.textStyle,
+            id = c.id,
+            scale = c.scale,
+            translateX = c.translateX,
+            translateY = c.translateY,
+            rotationDeg = c.rotationDeg,
+        )
+        c.isImage -> e.addImageClip(
+            uri = c.imageUri!!,
+            timelineStartUs = c.timelineStartUs,
+            durationUs = c.stillDurationUs,
+            trackId = trackId,
+            opacity = c.opacity,
+            effects = c.effects,
+            dstX = c.dstX, dstY = c.dstY, dstW = c.dstW, dstH = c.dstH,
             id = c.id,
             scale = c.scale,
             translateX = c.translateX,
@@ -211,5 +255,6 @@ class TimelineEngine {
     fun release() {
         editor?.release()
         editor = null
+        editorSurface = null
     }
 }

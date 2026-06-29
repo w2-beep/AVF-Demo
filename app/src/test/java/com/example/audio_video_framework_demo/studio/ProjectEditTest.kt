@@ -41,6 +41,30 @@ class ProjectEditTest {
     }
 
     @Test
+    fun image_clip_imports_as_a_still_and_extends_timeline_gaplessly() {
+        val img = EditClip(
+            id = "img",
+            sourceUri = "",
+            imageUri = "/storage/pic.png",
+            stillDurationUs = 3_000_000,
+            sourceWidth = 1920,
+            sourceHeight = 1080,
+        )
+        val p = projectWith(videoClip("a", 4_000_000), img)
+        val clips = p.mainVideoTrack!!.sortedClips
+        assertEquals(2, clips.size)
+        // Appended after the video, gapless; its stored duration is the timeline span.
+        assertEquals(4_000_000L, clips[1].timelineStartUs)
+        assertEquals(3_000_000L, clips[1].timelineDurationUs)
+        assertEquals(7_000_000L, p.durationUs)
+        // An Image Clip is a still, but NOT a Freeze (no media source) nor Text.
+        assertTrue(clips[1].isImage)
+        assertTrue(clips[1].isStill)
+        assertTrue(!clips[1].isFreeze)
+        assertTrue(!clips[1].isText)
+    }
+
+    @Test
     fun split_normal_clip_into_two_gapless_halves() {
         val p = projectWith(videoClip("a", 10_000_000))
         val out = p.apply(ProjectEdit.Split("a", 3_000_000, "a2"))

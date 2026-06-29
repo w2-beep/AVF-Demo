@@ -38,6 +38,11 @@ data class EditClip(
     /** > 0 makes this a still clip: a Freeze (with [sourceUri]) or a Text Clip
      *  (with [text]); holds one picture for this timeline duration. */
     val stillDurationUs: Long = 0L,
+    // Image Clip (CONTEXT "Image Clip"): the other still kind — its picture is a
+    // decoded image FILE rather than a video frame (Freeze) or rasterized text.
+    // Non-null path + [stillDurationUs] > 0 makes this an Image Clip; [sourceUri]
+    // stays empty (no media source — the native Image Pass decodes [imageUri]).
+    val imageUri: String? = null,
     // Text Clip (CONTEXT "Text Clip").
     val text: String? = null,
     val textStyle: TextStyle? = null,
@@ -68,8 +73,9 @@ data class EditClip(
     val sourceHeight: Int = 0,
 ) {
     val isText: Boolean get() = !text.isNullOrEmpty()
-    val isFreeze: Boolean get() = !isText && stillDurationUs > 0 && sourceUri.isNotEmpty()
-    val isStill: Boolean get() = isText || isFreeze
+    val isImage: Boolean get() = !imageUri.isNullOrEmpty()
+    val isFreeze: Boolean get() = !isText && !isImage && stillDurationUs > 0 && sourceUri.isNotEmpty()
+    val isStill: Boolean get() = isText || isImage || isFreeze
 
     /** Effective source-out, resolving -1 to in + known duration (or a fallback). */
     val effectiveSourceOutUs: Long

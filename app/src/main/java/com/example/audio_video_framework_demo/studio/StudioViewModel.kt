@@ -135,15 +135,29 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
     private fun onImport(sources: List<ImportSource>) {
         if (sources.isEmpty()) return
         val clips = sources.map { s ->
-            EditClip(
-                id = nextClipId(),
-                sourceUri = s.path,
-                sourceInUs = 0L,
-                sourceOutUs = -1L,
-                sourceDurationUs = s.durationUs,
-                sourceWidth = s.width,
-                sourceHeight = s.height,
-            )
+            if (s.isImage) {
+                // Image Clip (CONTEXT "Image Clip"): a still holding the decoded
+                // file; no media source. Probed pixel dims let its canvas box hug
+                // the picture directly (no native measure needed, unlike text).
+                EditClip(
+                    id = nextClipId(),
+                    sourceUri = "",
+                    imageUri = s.path,
+                    stillDurationUs = DEFAULT_IMAGE_US,
+                    sourceWidth = s.width,
+                    sourceHeight = s.height,
+                )
+            } else {
+                EditClip(
+                    id = nextClipId(),
+                    sourceUri = s.path,
+                    sourceInUs = 0L,
+                    sourceOutUs = -1L,
+                    sourceDurationUs = s.durationUs,
+                    sourceWidth = s.width,
+                    sourceHeight = s.height,
+                )
+            }
         }
         commit(_state.value.project.apply(ProjectEdit.Import(clips)))
     }
@@ -481,6 +495,7 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
         private const val TAG = "StudioVM"
         private const val DEFAULT_TEXT_US = 3_000_000L
         private const val DEFAULT_FREEZE_US = 3_000_000L
+        private const val DEFAULT_IMAGE_US = 3_000_000L
         private const val END_EPSILON_US = 200_000L
         const val MIN_PPS = 20f
         const val MAX_PPS = 320f

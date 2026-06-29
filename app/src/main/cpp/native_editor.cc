@@ -843,6 +843,74 @@ JNI_FN(jboolean, nativeAddTextClip)(JNIEnv* env, jobject, jlong handle,
     return JNI_TRUE;
 }
 
+// Adds an Image Clip (CONTEXT "Image Clip"): a still clip whose picture is the
+// decoded image file `juri` (the still-clip twin of nativeAddTextClip). No media
+// source — the native Image Pass decodes the file — so it holds one picture for
+// `durationUs`. Layout transform scalars persist across rebuild/reconcile, like
+// the Text Clip, so a canvas-manipulated Image Clip keeps its transform.
+JNI_FN(jboolean, nativeAddImageClip)(JNIEnv* env, jobject, jlong handle,
+                                     jstring jid,
+                                     jstring juri, jstring jtrackId,
+                                     jlong timelineStartUs, jlong durationUs,
+                                     jfloat jopacity, jobjectArray jeffects,
+                                     jfloat jdstX, jfloat jdstY,
+                                     jfloat jdstW, jfloat jdstH,
+                                     jfloat jscale, jfloat jtranslateX,
+                                     jfloat jtranslateY, jfloat jrotationDeg) {
+    auto* h = holder_of(handle);
+    if (!h || !juri) return JNI_FALSE;
+
+    const char* uc = env->GetStringUTFChars(juri, nullptr);
+    std::string uri = uc ? uc : "";
+    env->ReleaseStringUTFChars(juri, uc);
+    if (uri.empty()) return JNI_FALSE;
+
+    std::string clip_id;
+    if (jid) {
+        const char* ic = env->GetStringUTFChars(jid, nullptr);
+        clip_id = ic ? ic : "";
+        env->ReleaseStringUTFChars(jid, ic);
+    }
+
+    std::string track_id;
+    if (jtrackId) {
+        const char* tc = env->GetStringUTFChars(jtrackId, nullptr);
+        track_id = tc ? tc : "";
+        env->ReleaseStringUTFChars(jtrackId, tc);
+    }
+
+    avf::ClipDescriptor clip;
+    clip.id             = std::move(clip_id);   // Clip Identity (ADR-0002 demo)
+    clip.track_id       = std::move(track_id);
+    clip.timeline_start = avf::ClockTime::from_microseconds(
+        timelineStartUs < 0 ? 0 : timelineStartUs);
+    clip.still_duration = durationUs > 0
+                              ? avf::ClockTime::from_microseconds(durationUs)
+                              : avf::kClockTimeNone;
+    clip.image.uri      = std::move(uri);   // Image Pass decodes this file
+    clip.opacity        = jopacity;
+    effects_from_jarray(env, jeffects, clip.effects);
+    clip.dst_rect.x     = jdstX;
+    clip.dst_rect.y     = jdstY;
+    clip.dst_rect.w     = jdstW;
+    clip.dst_rect.h     = jdstH;
+    // Static Layout transform (剪映 基础变换, ADR-0003): persisted so a canvas-
+    // manipulated Image Clip survives rebuild/reconcile. The live
+    // set_clip_transform fast-path mutates these same scalars by Clip Identity.
+    clip.scale          = jscale;
+    clip.translate_x    = jtranslateX;
+    clip.translate_y    = jtranslateY;
+    clip.rotation_deg   = jrotationDeg;
+    consume_staged_keyframes(h, clip);
+
+    auto r = h->editor->add_clip(std::move(clip));
+    if (!r) {
+        LOGE("add_clip(image) failed: %s", r.error().message().c_str());
+        return JNI_FALSE;
+    }
+    return JNI_TRUE;
+}
+
 // Measure a Text Clip's rendered picture size in px (ADR-0003 demo Phase 2): the
 // ink-expanded Text Pass output texture for this content+style on a canvasW×
 // canvasH canvas. Used by the host to size the canvas selection box so it hugs

@@ -270,6 +270,40 @@ class NativeEditor {
     }
 
     /**
+     * Add an Image Clip (CONTEXT "Image Clip"): a still clip whose picture is a
+     * decoded image FILE (the still-clip twin of a Text Clip). It carries no
+     * media source — [uri] is the image path the native Image Pass decodes —
+     * and holds that one picture for [durationUs]. Layout transform scalars are
+     * persisted so a canvas-manipulated Image Clip survives rebuild/reconcile,
+     * exactly like [addTextClip].
+     */
+    @Suppress("LongParameterList")
+    fun addImageClip(
+        uri: String,
+        timelineStartUs: Long,
+        durationUs: Long,
+        trackId: String,
+        opacity: Float = 1.0f,
+        effects: List<EffectInstance> = emptyList(),
+        dstX: Float = 0.0f,
+        dstY: Float = 0.0f,
+        dstW: Float = 1.0f,
+        dstH: Float = 1.0f,
+        id: String = "",
+        scale: Float = 1.0f,
+        translateX: Float = 0.0f,
+        translateY: Float = 0.0f,
+        rotationDeg: Float = 0.0f,
+    ): Boolean {
+        check(handle != 0L) { "editor already released" }
+        return nativeAddImageClip(
+            handle, id, uri, trackId, timelineStartUs, durationUs,
+            opacity, effects.toTypedArray(), dstX, dstY, dstW, dstH,
+            scale, translateX, translateY, rotationDeg,
+        )
+    }
+
+    /**
      * Add a time-ranged Effect Track span (issues 0017 / 0018 / 0019). While
      * the playhead is inside `[startMs, endMs)` the [effect] re-processes
      * either the WHOLE composited frame (Scope = global) or ONE specific
@@ -517,6 +551,14 @@ class NativeEditor {
         handle: Long, content: String, size: Float, style: TextStyle?,
         canvasWidth: Int, canvasHeight: Int,
     ): Long
+    @Suppress("LongParameterList")
+    private external fun nativeAddImageClip(
+        handle: Long, id: String, uri: String, trackId: String,
+        timelineStartUs: Long, durationUs: Long,
+        opacity: Float, effects: Array<EffectInstance>,
+        dstX: Float, dstY: Float, dstW: Float, dstH: Float,
+        scale: Float, translateX: Float, translateY: Float, rotationDeg: Float,
+    ): Boolean
     @Suppress("LongParameterList")
     private external fun nativeAddTextClip(
         handle: Long, id: String, content: String, trackId: String,

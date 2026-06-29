@@ -105,9 +105,10 @@ class MediaSourcePicker(
         host.lifecycle.addObserver(this)
     }
 
-    /** Launches the SAF picker filtered to any "video" MIME type. */
-    fun launchBrowse() {
-        pickVideo.launch(arrayOf("video/*"))
+    /** Launches the SAF picker filtered to the given MIME types (default: any
+     *  video). Pass image MIME types to pick an image for an Image Clip. */
+    fun launchBrowse(mimeTypes: Array<String> = arrayOf("video/*")) {
+        pickVideo.launch(mimeTypes)
     }
 
     /**

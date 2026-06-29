@@ -27,6 +27,7 @@ import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.ContentCut
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material3.Button
@@ -65,6 +66,7 @@ fun StudioScreen(
     onSurfaceAvailable: (Surface) -> Unit,
     onSurfaceDestroyed: () -> Unit,
     onImportClick: () -> Unit,
+    onImportImageClick: () -> Unit,
     onBack: () -> Unit,
 ) {
     val snackbar = remember { SnackbarHostState() }
@@ -90,6 +92,7 @@ fun StudioScreen(
                 canExport = state.hasContent && !state.exporting,
                 onBack = onBack,
                 onImport = onImportClick,
+                onImportImage = onImportImageClick,
                 onExport = { onIntent(EditorIntent.Export) },
             )
 
@@ -179,6 +182,7 @@ private fun TopBar(
     canExport: Boolean,
     onBack: () -> Unit,
     onImport: () -> Unit,
+    onImportImage: () -> Unit,
     onExport: () -> Unit,
 ) {
     Row(
@@ -194,7 +198,10 @@ private fun TopBar(
         Text("剪辑", color = StudioColors.OnSurface, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
         Spacer(Modifier.weight(1f))
         IconButton(onClick = onImport) {
-            Icon(Icons.Filled.Add, contentDescription = "导入", tint = StudioColors.OnSurface)
+            Icon(Icons.Filled.Add, contentDescription = "导入视频", tint = StudioColors.OnSurface)
+        }
+        IconButton(onClick = onImportImage) {
+            Icon(Icons.Filled.Image, contentDescription = "导入图片", tint = StudioColors.OnSurface)
         }
         Button(
             onClick = onExport,

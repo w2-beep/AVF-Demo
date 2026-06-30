@@ -82,11 +82,6 @@ sealed interface EditorIntent {
      *  open + pump warm) is paid while the panel animates in — the user's first
      *  keystroke is then a cheap in-place SetText instead of a full rebuild. */
     object TextSessionStart : EditorIntent
-    /** 剪映「新建文本」: finalise the current text clip (keeping it if non-blank) and
-     *  immediately open a fresh draft, WITHOUT leaving the text page. Lets you stack
-     *  multiple text clips; works even when the just-finished clip is still selected
-     *  (which otherwise routes [TextSessionStart] into an EDIT of that clip). */
-    object TextSessionNew : EditorIntent
     /** Live per-keystroke text edit (剪映 输入即显示). Starts/continues an editing
      *  session: creates a Text Clip on the first keystroke (or edits the selected
      *  one), live-updates its content via a debounced warm Reconcile, and

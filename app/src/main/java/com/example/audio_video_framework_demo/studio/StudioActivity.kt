@@ -6,6 +6,7 @@ import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.viewModels
+import androidx.core.view.WindowCompat
 import androidx.compose.runtime.getValue
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.lifecycleScope
@@ -35,6 +36,13 @@ class StudioActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // Edge-to-edge so the soft keyboard is reported as a WindowInsets.ime inset
+        // (not a window resize/pan). Combined with windowSoftInputMode=adjustNothing,
+        // the Compose root stays full-screen when the keyboard opens — the preview
+        // canvas keeps its exact size and position, and only the bottom tool panel
+        // (which opts in via imePadding) floats up above the keyboard. 剪映-style
+        // floating: the keyboard overlays the bottom, it never pushes the canvas.
+        WindowCompat.setDecorFitsSystemWindows(window, false)
         LogSinkInstaller.install(this, silentIfDenied = true)
 
         picker = MediaSourcePicker(this)

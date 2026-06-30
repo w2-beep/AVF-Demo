@@ -124,7 +124,6 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
             is EditorIntent.SetSpeedSelected -> selected()?.let { commit(_state.value.project.apply(ProjectEdit.SetSpeed(it.id, intent.speed, intent.pitchFollow))) }
             is EditorIntent.AddText -> onAddText(intent.text)
             EditorIntent.TextSessionStart -> onTextSessionStart()
-            EditorIntent.TextSessionNew -> onTextSessionNew()
             is EditorIntent.TextInput -> onTextInput(intent.content)
             EditorIntent.TextInputDone -> onTextInputDone()
             is EditorIntent.SetTextAnimSelected -> onSetTextAnim(intent.textAnim)
@@ -245,7 +244,10 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
         timelineStartUs = atUs,
         textSizeFrac = 0.08f,
         textFillRgba = 0xFFFFFFFFL,
-        dstY = 0.78f,
+        // 剪映: a new text clip spawns CENTERED in the frame. The dst rect is the
+        // full width (dstX=0,dstW=1 → horizontally centred text) and a 0.18-tall
+        // band vertically centred: dstY = (1 - dstH) / 2.
+        dstY = (1f - 0.18f) / 2f,
         dstH = 0.18f,
     )
 
@@ -255,6 +257,16 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
     private fun onMoveClipToTrack(intent: EditorIntent.MoveClipToTrack) {
         val p = _state.value.project
         if (p.findClip(intent.clipId) == null) return
+        // Dropping a clip onto a brand-new lane (null target) when it is the SOLE
+        // occupant of its current lane is pointless: the reducer mints the new lane,
+        // the now-empty source lane is dropped, and we collapse straight back to a
+        // single lane in the same spot — which reads to the user as the drag
+        // "snapping back". Degrade to a plain in-lane time move instead (no churn).
+        val src = p.trackOf(intent.clipId)
+        if (intent.targetTrackId == null && src != null && src.clips.size == 1) {
+            commit(p.apply(ProjectEdit.Move(intent.clipId, intent.toTimelineUs)))
+            return
+        }
         val targetId = intent.targetTrackId ?: run {
             val existing = p.tracks.map { it.id }.toSet()
             var n = p.tracks.count { it.kind == TrackKind.Text }
@@ -300,16 +312,11 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
      *  already open. */
     private fun onTextSessionStart() {
         if (textSessionClipId != null) return
-        startTextSession("")
-    }
-
-    /** 剪映「新建文本」: finalise whatever the page is currently on (keeping it if
-     *  non-blank, dropping a blank draft) and open a fresh draft. Crucially this
-     *  CLEARS the selection before [startTextSession] so it can't fall into the
-     *  EDIT branch on the just-finished clip — which is exactly what blocked adding
-     *  a 2nd text clip (the finished clip stays selected → re-entry edited it). */
-    private fun onTextSessionNew() {
-        onTextInputDone()
+        // 剪映: the 文字 tool ALWAYS spawns a fresh text clip. A just-finished text
+        // clip stays selected (so it can be dragged/styled), so clear the selection
+        // first — otherwise startTextSession's edit-vs-create check would re-open
+        // the previous clip instead of adding a new one. Real-time typing then
+        // builds the clip as you type; no explicit「新建文本」action is needed.
         _state.update { it.copy(selectedClipId = null) }
         startTextSession("")
     }

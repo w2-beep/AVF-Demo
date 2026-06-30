@@ -12,6 +12,7 @@ import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -29,9 +30,11 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChanged
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
@@ -44,11 +47,21 @@ import kotlin.math.roundToInt
 import kotlinx.coroutines.withTimeoutOrNull
 
 private val RulerH = 26.dp
-private val VideoH = 58.dp
-private val AudioH = 18.dp
-private val TextRowH = 30.dp
+// 剪映: a slimmer main-video strip so the overlay (text) lanes below it get real
+// estate — the old 58dp strip left almost no room under one text lane, making it
+// hard to drag a text clip down to another lane / a new lane.
+private val VideoH = 44.dp
+private val AudioH = 16.dp
+private val TextRowH = 32.dp
 private val HandleW = 18.dp
-private val LaneGap = 4.dp
+private val LaneGap = 6.dp
+// Vertical gap between stacked text lanes — shared by drawing, hit-testing and
+// drop resolution so a finger's Y maps to exactly the lane it's over.
+private const val LANE_GAP_PX = 3f
+// How many text lanes the (fixed-height) timeline reserves room for. The last is
+// the reachable "drop for a NEW lane" zone. Kept constant so the timeline height
+// never changes with the live track count (which would resize the preview).
+private const val TEXT_LANES_SHOWN = 3
 
 /**
  * 剪映-model Timeline: a fixed center playhead with content that scrolls under it
@@ -79,15 +92,28 @@ fun Timeline(
     // gesture never restarts mid-drag).
     val tracksState = rememberUpdatedState(state.project.tracks)
     val textTracksState = rememberUpdatedState(textTracks)
-    val selectedIdState = rememberUpdatedState(state.selectedClipId)
     val selectedClipState = rememberUpdatedState(state.selectedClip)
 
     // Live gesture previews (committed on release so the canvas stays cheap).
     var dragOffsetPx by remember { mutableStateOf(0f) }
+    var dragY by remember { mutableStateOf(0f) }          // vertical move accum (cross-lane)
+    var draggingId by remember { mutableStateOf<String?>(null) } // clip lifted for a move
+    var dragPointerY by remember { mutableStateOf(0f) }    // live finger Y for drop highlight
     var trimLeftPx by remember { mutableStateOf(0f) }
     var trimRightPx by remember { mutableStateOf(0f) }
 
-    BoxWithConstraints(modifier) {
+    val haptic = LocalHapticFeedback.current
+
+    // FIXED height (剪映): ruler + video + audio + room for TEXT_LANES_SHOWN text
+    // lanes (the last doubling as the reachable "drop here for a NEW lane" zone,
+    // ADR-0005). It must NOT grow with the actual track count — opening the text
+    // tool pre-creates a draft text track, and a height that grew with it would
+    // shrink the (weight) preview above ("点文字画布缩小一点"). Beyond the shown
+    // lanes content just clips; typical projects use 1–2 overlay lanes.
+    val laneStep = TextRowH + with(density) { LANE_GAP_PX.toDp() }
+    val timelineH = RulerH + VideoH + AudioH + LaneGap + laneStep * TEXT_LANES_SHOWN + 6.dp
+
+    BoxWithConstraints(modifier.height(timelineH)) {
         val widthPx = with(density) { maxWidth.toPx() }
         val centerX = widthPx / 2f
         val rulerPx = with(density) { RulerH.toPx() }
@@ -105,13 +131,13 @@ fun Timeline(
                 .fillMaxSize()
                 // SINGLE gesture arbiter for the whole timeline (no overlapping
                 // gesture regions, so behaviour is deterministic everywhere):
-                //   • pinch                -> zoom (px/s)
-                //   • drag                 -> scrub (seek), committed on release
-                //   • press-hold a SELECTED clip, THEN drag -> move that clip
-                // The move branch is entered ONLY when the touch starts on the
-                // already-selected clip AND the finger stays still past the
-                // long-press timeout; any earlier movement is a scrub, so a
-                // selected clip under the centre playhead never blocks scrubbing.
+                //   • pinch                       -> zoom (px/s)
+                //   • drag                        -> scrub (seek), committed on release
+                //   • press-hold ANY clip, lift, then drag -> move that clip
+                // The move branch is entered when the touch lands on a clip and the
+                // finger stays still past the long-press timeout (haptic "pop" on
+                // lift); any earlier movement is a scrub, so a clip under the centre
+                // playhead never blocks scrubbing, and an early release is a tap.
                 .pointerInput(Unit) {
                     awaitEachGesture {
                         val down = awaitFirstDown(requireUnconsumed = false)
@@ -121,10 +147,15 @@ fun Timeline(
                             tracksState.value, downUs, down.position.y,
                             videoTop, videoPx, textTop, textRowPx, textTracksState.value,
                         )
-                        val onSelected = hit != null && hit.id == selectedIdState.value
 
                         var moveMode = false
-                        if (onSelected) {
+                        if (hit != null) {
+                            // Hold still past the long-press timeout to LIFT the clip
+                            // (move); movement before that is a scrub; an early release
+                            // is a tap (the tap detector selects). 剪映 grabs ANY clip
+                            // directly — no need to tap-select it first, which is why
+                            // the old "must be already selected" gate felt like the
+                            // clip "移不动".
                             // true = moved first (scrub) · false = released (tap) ·
                             // null = held still past timeout (move).
                             val sloped = withTimeoutOrNull(viewConfiguration.longPressTimeoutMillis) {
@@ -143,41 +174,48 @@ fun Timeline(
                             moveMode = sloped == null
                         }
 
-                        if (moveMode) {
+                        if (moveMode && hit != null) {
+                            // Lift: select + haptic "pop", then the clip block tracks
+                            // the finger (X always, Y for cross-lane stills) so the move
+                            // is visible — the old code only nudged the trim handles,
+                            // leaving the clip itself frozen ("没有剪映那种感觉").
+                            onIntent(EditorIntent.Select(hit.id))
+                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                            draggingId = hit.id
+                            dragPointerY = down.position.y
                             var pressed = true
-                            var dragY = 0f  // vertical accumulation for cross-lane (ADR-0005)
                             while (pressed) {
                                 val e = awaitPointerEvent()
                                 val pan = e.calculatePan()
                                 if (pan.x != 0f || pan.y != 0f) {
                                     dragOffsetPx += pan.x
                                     dragY += pan.y
+                                    dragPointerY = down.position.y + dragY
                                     e.changes.forEach { if (it.positionChanged()) it.consume() }
                                 }
                                 pressed = e.changes.any { it.pressed }
                             }
-                            val s = selectedClipState.value
-                            if (s != null) {
-                                val newStartUs = (s.timelineStartUs + (dragOffsetPx / pxPerUs0).toLong()).coerceAtLeast(0L)
-                                // 长按换轨 (ADR-0005): only overlay (still) clips cross
-                                // lanes; the main video track stays a gapless spine.
-                                if (s.isStill) {
-                                    val finalY = down.position.y + dragY
-                                    val srcId = tracksState.value.firstOrNull { t -> t.clips.any { it.id == s.id } }?.id
-                                    val drop = resolveDrop(finalY, textTop, textRowPx, textTracksState.value)
-                                    when {
-                                        drop.newLane ->
-                                            onIntent(EditorIntent.MoveClipToTrack(s.id, null, newStartUs))
-                                        drop.trackId != null && drop.trackId != srcId ->
-                                            onIntent(EditorIntent.MoveClipToTrack(s.id, drop.trackId, newStartUs))
-                                        else ->
-                                            onIntent(EditorIntent.MoveSelected(newStartUs))
-                                    }
-                                } else {
-                                    onIntent(EditorIntent.MoveSelected(newStartUs))
+                            val newStartUs = (hit.timelineStartUs + (dragOffsetPx / pxPerUs0).toLong()).coerceAtLeast(0L)
+                            // 长按换轨 (ADR-0005): only overlay (still) clips cross
+                            // lanes; the main video track stays a gapless spine.
+                            if (hit.isStill) {
+                                val finalY = down.position.y + dragY
+                                val srcId = tracksState.value.firstOrNull { t -> t.clips.any { it.id == hit.id } }?.id
+                                val drop = resolveDrop(finalY, textTop, textRowPx, textTracksState.value)
+                                when {
+                                    drop.newLane ->
+                                        onIntent(EditorIntent.MoveClipToTrack(hit.id, null, newStartUs))
+                                    drop.trackId != null && drop.trackId != srcId ->
+                                        onIntent(EditorIntent.MoveClipToTrack(hit.id, drop.trackId, newStartUs))
+                                    else ->
+                                        onIntent(EditorIntent.MoveSelected(newStartUs))
                                 }
+                            } else {
+                                onIntent(EditorIntent.MoveSelected(newStartUs))
                             }
+                            draggingId = null
                             dragOffsetPx = 0f
+                            dragY = 0f
                         } else {
                             var liveUs = playheadState.value
                             var moved = false
@@ -234,19 +272,42 @@ fun Timeline(
         ) {
             drawRuler(this, centerX, playheadUs, pxPerUs, rulerPx, density)
 
+            // Drop-target highlight UNDER the clips: while a still clip is lifted,
+            // shade the lane (or the new-lane zone) its finger is over so the user
+            // sees where it will land (剪映).
+            val dragging = draggingId
+            if (dragging != null && state.project.findClip(dragging)?.isStill == true) {
+                val drop = resolveDrop(dragPointerY, textTop, textRowPx, textTracks)
+                val hlTop = when {
+                    drop.newLane -> textTop + textTracks.size * (textRowPx + LANE_GAP_PX)
+                    drop.trackId != null ->
+                        textTop + textTracks.indexOfFirst { it.id == drop.trackId }.coerceAtLeast(0) * (textRowPx + LANE_GAP_PX)
+                    else -> null
+                }
+                if (hlTop != null) {
+                    drawRoundRectCompat(StudioColors.Accent.copy(alpha = 0.18f), 0f, hlTop, size.width, textRowPx, 6f)
+                    drawRoundRectCompat(StudioColors.Accent.copy(alpha = 0.7f), 1.5f, hlTop, size.width - 3f, textRowPx, 6f, fill = false, stroke = 2f)
+                }
+            }
+
             // Video track + audio lane (audio = placeholder mirror of video clips).
             state.project.mainVideoTrack?.let { vt ->
                 for (clip in vt.sortedClips) {
-                    drawClipBlock(this, clip, usToX(clip.timelineStartUs), clip.timelineDurationUs * pxPerUs, videoTop, videoPx, state.selectedClipId == clip.id, thumbnails)
+                    val dx = if (clip.id == dragging) dragOffsetPx else 0f
+                    drawClipBlock(this, clip, usToX(clip.timelineStartUs) + dx, clip.timelineDurationUs * pxPerUs, videoTop, videoPx, state.selectedClipId == clip.id, thumbnails)
                     drawAudioLane(this, usToX(clip.timelineStartUs), clip.timelineDurationUs * pxPerUs, audioTop, audioPx)
                 }
             }
 
-            // Text tracks (stacked overlays).
+            // Text tracks (stacked overlays). The lifted clip follows the finger
+            // (X + Y) so a cross-lane drag reads as picking it up and moving it.
             textTracks.forEachIndexed { i, tt ->
-                val top = textTop + i * (textRowPx + 2f)
+                val top = textTop + i * (textRowPx + LANE_GAP_PX)
                 for (clip in tt.sortedClips) {
-                    drawTextClipBlock(this, clip, usToX(clip.timelineStartUs), clip.timelineDurationUs * pxPerUs, top, textRowPx, state.selectedClipId == clip.id)
+                    val isDragging = clip.id == dragging
+                    val dx = if (isDragging) dragOffsetPx else 0f
+                    val dy = if (isDragging) dragY else 0f
+                    drawTextClipBlock(this, clip, usToX(clip.timelineStartUs) + dx, clip.timelineDurationUs * pxPerUs, top + dy, textRowPx, state.selectedClipId == clip.id)
                 }
             }
 
@@ -274,9 +335,12 @@ fun Timeline(
             )
         }
 
-        // --- Selected-clip overlays: move body + trim handles ---
+        // --- Selected-clip overlays: trim handles ---
+        // Hidden while a move drag is live (draggingId != null): the clip block is
+        // following the finger on the Canvas, so handles pinned to its old lane/x
+        // would only confuse.
         val sel = state.selectedClip
-        if (sel != null) {
+        if (sel != null && draggingId == null) {
             val track = state.project.trackOf(sel.id)
             val (rowTop, rowH) = rowOf(sel, track, videoTop, videoPx, textTop, textRowPx, textTracks)
             val baseLeft = usToX(sel.timelineStartUs)
@@ -366,11 +430,13 @@ private fun resolveDrop(
     textTracks: List<EditTrack>,
 ): DropTarget {
     textTracks.forEachIndexed { i, tt ->
-        val top = textTop + i * (textRowPx + 2f)
-        if (y in top..(top + textRowPx)) return DropTarget(tt.id, false)
+        val top = textTop + i * (textRowPx + LANE_GAP_PX)
+        // Include the gap above each lane in its band so the boundary between
+        // lanes is never a dead zone the finger can fall into.
+        if (y in (top - LANE_GAP_PX)..(top + textRowPx)) return DropTarget(tt.id, false)
     }
     // Below the last text lane → a new lane; above the text region → same lane.
-    val lastBottom = textTop + textTracks.size * (textRowPx + 2f)
+    val lastBottom = textTop + textTracks.size * (textRowPx + LANE_GAP_PX)
     return if (y > lastBottom) DropTarget(null, true) else DropTarget(null, false)
 }
 
@@ -389,7 +455,7 @@ private fun hitTest(
             ?.clips?.firstOrNull { atUs in it.timelineStartUs until it.timelineEndUs }
     }
     textTracks.forEachIndexed { i, tt ->
-        val top = textTop + i * (textRowPx + 2f)
+        val top = textTop + i * (textRowPx + LANE_GAP_PX)
         if (y in top..(top + textRowPx)) {
             return tt.clips.firstOrNull { atUs in it.timelineStartUs until it.timelineEndUs }
         }
@@ -408,7 +474,7 @@ private fun rowOf(
 ): Pair<Float, Float> {
     if (track == null || track.kind == TrackKind.Video) return videoTop to videoPx
     val idx = textTracks.indexOfFirst { it.id == track.id }.coerceAtLeast(0)
-    return (textTop + idx * (textRowPx + 2f)) to textRowPx
+    return (textTop + idx * (textRowPx + LANE_GAP_PX)) to textRowPx
 }
 
 // --- drawing ---------------------------------------------------------------

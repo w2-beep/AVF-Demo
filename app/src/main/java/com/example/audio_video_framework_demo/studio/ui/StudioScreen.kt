@@ -113,12 +113,15 @@ fun StudioScreen(
                 contentAlignment = Alignment.Center,
             ) {
                 if (state.hasContent) {
-                    // 剪映-style: fit the video INSIDE the preview pane (letterboxed,
-                    // centred, with margins) instead of stretching to full width.
+                    // 剪映: the preview fills the whole pane above the control stack
+                    // (BIG, like CapCut), letterboxing the video inside. Its size is
+                    // stable because the control stack below has a constant height and
+                    // the keyboard pans rather than resizes (manifest adjustPan), so a
+                    // ratio change only re-letterboxes within this same pane.
                     BoxWithConstraints(
                         modifier = Modifier
                             .fillMaxSize()
-                            .padding(horizontal = 24.dp, vertical = 12.dp),
+                            .padding(horizontal = 16.dp, vertical = 10.dp),
                         contentAlignment = Alignment.Center,
                     ) {
                         val ratio = state.project.projectWidth.toFloat() / state.project.projectHeight
@@ -172,6 +175,12 @@ fun StudioScreen(
                 }
             }
 
+            // The control stack (transport + timeline + toolbar) is ALWAYS in flow at
+            // a constant height, so the preview above it (weight 1f) stays a constant
+            // BIG size — opening a tool never reflows it. Tools render as a floating
+            // overlay over this stack (below), and the soft keyboard pans the whole
+            // window up (manifest adjustPan) instead of resizing it, so even text
+            // editing only SLIDES the canvas, never shrinks it.
             if (state.hasContent) {
                 TransportBar(state, onIntent)
                 Timeline(
@@ -179,7 +188,6 @@ fun StudioScreen(
                     onIntent = onIntent,
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(170.dp)
                         .background(StudioColors.Background),
                 )
             }
@@ -195,9 +203,9 @@ fun StudioScreen(
             }
         }
         // 剪映-style floating tool page (ADR-0005 UX): the active tool renders as its
-        // own bottom layer OVER the content — covering the toolbar but NOT reflowing
-        // the column — so opening a tool no longer compresses the preview ("顶到上面").
-        // The header 完成 dismisses back to the toolbar.
+        // own bottom layer OVER the control stack — it never reflows the column, so
+        // the preview keeps its size. TEXT included: its keyboard pans the window
+        // (adjustPan), it doesn't resize the canvas.
         if (state.activeTool != null) {
             ToolOverlay(state, onIntent)
         }
@@ -375,6 +383,32 @@ private fun BottomToolbar(state: StudioUiState, onIntent: (EditorIntent) -> Unit
     }
 }
 
+/** 剪映-style panel header: tool title on the left, 完成 on the right. 完成 just
+ *  closes the tool (SelectTool null); for TEXT the panel's DisposableEffect
+ *  finalises the typing burst as it leaves composition. */
+@Composable
+private fun PanelHeader(label: String, onDone: () -> Unit) {
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .padding(start = 16.dp, end = 8.dp, top = 8.dp, bottom = 2.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(label, color = StudioColors.OnSurface, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+        Spacer(Modifier.weight(1f))
+        Text(
+            "完成",
+            color = StudioColors.Accent,
+            fontSize = 15.sp,
+            fontWeight = FontWeight.SemiBold,
+            modifier = Modifier
+                .clip(RoundedCornerShape(8.dp))
+                .clickable(onClick = onDone)
+                .padding(horizontal = 12.dp, vertical = 6.dp),
+        )
+    }
+}
+
 @Composable
 private fun BoxScope.ToolOverlay(state: StudioUiState, onIntent: (EditorIntent) -> Unit) {
     val toolId = state.activeTool ?: return
@@ -385,30 +419,12 @@ private fun BoxScope.ToolOverlay(state: StudioUiState, onIntent: (EditorIntent) 
             .fillMaxWidth()
             .clip(RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp))
             .background(StudioColors.Surface)
-            // Rise above the soft keyboard so the text field stays visible while typing.
+            // Float the whole panel (incl. its text field) above the soft keyboard.
+            // The window itself does NOT move/resize (adjustNothing + edge-to-edge),
+            // so the canvas above stays put — the keyboard just overlays the bottom.
             .imePadding(),
     ) {
-        // Header: tool title + 完成. 完成 just closes the tool; for TEXT the panel's
-        // DisposableEffect finalises the typing burst as it leaves composition.
-        Row(
-            Modifier
-                .fillMaxWidth()
-                .padding(start = 16.dp, end = 8.dp, top = 8.dp, bottom = 2.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Text(label, color = StudioColors.OnSurface, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
-            Spacer(Modifier.weight(1f))
-            Text(
-                "完成",
-                color = StudioColors.Accent,
-                fontSize = 15.sp,
-                fontWeight = FontWeight.SemiBold,
-                modifier = Modifier
-                    .clip(RoundedCornerShape(8.dp))
-                    .clickable { onIntent(EditorIntent.SelectTool(null)) }
-                    .padding(horizontal = 12.dp, vertical = 6.dp),
-            )
-        }
+        PanelHeader(label) { onIntent(EditorIntent.SelectTool(null)) }
         when (toolId) {
             StudioTools.EDIT -> EditPanel(state, onIntent)
             StudioTools.TEXT -> TextPanel(state, onIntent)
@@ -465,28 +481,22 @@ private fun TextPanel(state: StudioUiState, onIntent: (EditorIntent) -> Unit) {
         when (tab) {
             TEXT_TAB_ANIM -> TextAnimPicker(state, onIntent)
             else -> {
+                // 剪映: a single compact input row above the keyboard so the panel
+                // covers as little of the canvas as possible (it grows to a few
+                // lines only when you actually type multiple lines). A floating
+                // `label` reserves extra vertical space, so use a `placeholder`
+                // instead and keep the field starting at one line.
                 OutlinedTextField(
                     value = text,
                     onValueChange = { text = it; onIntent(EditorIntent.TextInput(it)) },
-                    label = { Text("输入文字") },
+                    placeholder = { Text("输入文字") },
                     modifier = Modifier.fillMaxWidth(),
                     // 多行:软键盘回车插入换行(singleLine=true 会把 IME 动作变成「完成」,
                     // 吞掉换行)。native Text Pass 支持 \n 换行(ADR-0037)。
                     singleLine = false,
-                    minLines = 2,
-                    maxLines = 5,
+                    minLines = 1,
+                    maxLines = 4,
                 )
-                Spacer(Modifier.height(8.dp))
-                // 剪映「新建文本」: finalise the current clip and open a fresh draft so
-                // you can stack multiple text clips without leaving the page.
-                Button(
-                    onClick = { onIntent(EditorIntent.TextSessionNew) },
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Icon(Icons.Filled.Add, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text("新建文本")
-                }
             }
         }
     }

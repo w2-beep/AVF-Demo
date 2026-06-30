@@ -41,6 +41,18 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
     private val redoStack = ArrayDeque<EditProject>()
 
     private var rebuildJob: Job? = null
+    // One-shot 文字→动画 entrance preview (剪映: tapping a preset plays it once).
+    // Held so a re-tap / manual transport cancels the pending timed pause.
+    private var previewJob: Job? = null
+    // Undo base for an in-flight 样式/花字 restyle gesture (剪映 live_one_undo):
+    // snapshotted on the first SetTextStyleLive, drained by SetTextStyleCommit so
+    // a whole slider drag collapses into ONE undo entry. Null = no open gesture.
+    private var styleSessionBase: EditProject? = null
+    // Coalescing live restyle reconcile (剪映 实时响应): a debounce only fires after
+    // the finger STOPS, so a continuous drag would show nothing until release. This
+    // reconciles back-to-back while the value keeps changing, landing on the latest.
+    private var styleLiveJob: Job? = null
+    @Volatile private var liveReconcileDirty = false
     private var clipSeq = 0
     private var textTrackPlaced = false
 
@@ -128,6 +140,8 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
             is EditorIntent.TextInput -> onTextInput(intent.content)
             EditorIntent.TextInputDone -> onTextInputDone()
             is EditorIntent.SetTextAnimSelected -> onSetTextAnim(intent.textAnim)
+            is EditorIntent.SetTextStyleLive -> onSetTextStyleLive(intent.textStyle)
+            is EditorIntent.SetTextStyleCommit -> onSetTextStyleCommit(intent.textStyle)
             EditorIntent.Undo -> onUndo()
             EditorIntent.Redo -> onRedo()
 
@@ -297,7 +311,9 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
         stillDurationUs = DEFAULT_TEXT_US,
         timelineStartUs = atUs,
         textSizeFrac = 0.08f,
-        textFillRgba = 0xFFFFFFFFL,
+        // Fill colour now lives in TextStyle (ADR-0036 merge); a fresh clip starts
+        // with the default opaque-white solid fill and no decorations.
+        textStyle = com.example.audio_video_framework_demo.TextStyle(),
         // 剪映: a new text clip spawns CENTERED in the frame. The dst rect is the
         // full width (dstX=0,dstW=1 → horizontally centred text) and a 0.18-tall
         // band vertically centred: dstY = (1 - dstH) / 2.
@@ -461,8 +477,122 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
         val id = _state.value.editingTextClipId
             ?: _state.value.selectedClip?.takeIf { it.isText }?.id
             ?: return
-        commit(_state.value.project.apply(ProjectEdit.SetTextAnim(id, textAnim)))
+        // Record undo + set the project, but DRIVE THE REBUILD OURSELVES instead of
+        // commit()'s debounced scheduleRebuild — that path ends with isPlaying=false
+        // and would kill the preview we are about to start. (One discrete tap = one
+        // undo entry, same as before.)
+        undoStack.addLast(_state.value.project)
+        if (undoStack.size > MAX_HISTORY) undoStack.removeFirst()
+        redoStack.clear()
+        setProject(_state.value.project.apply(ProjectEdit.SetTextAnim(id, textAnim)))
+
+        // 剪映: selecting an entrance animation immediately plays it ONCE so you see
+        // the glyphs animate in. Stage the anim via a LIGHTWEIGHT warm reconcile
+        // (no rebuildNow spinner / isPlaying churn — that flicker made taps feel
+        // unresponsive), then seek to the clip's start and play through the
+        // entrance window, then pause on the settled result. 无 (empty anim) just
+        // reconciles. We replay even when re-tapping the same preset.
+        previewJob?.cancel()
+        styleLiveJob?.cancel()
+        previewJob = viewModelScope.launch {
+            reconcileLive()
+            if (!engine.isPrepared) return@launch
+            val clip = _state.value.project.findClip(id) ?: return@launch
+            if (textAnim.isEmpty()) {
+                // No entrance to preview; just make sure we're paused at the clip.
+                engine.pause()
+                _state.update { it.copy(isPlaying = false) }
+                return@launch
+            }
+            val startUs = clip.timelineStartUs
+            val glyphs = clip.text?.let { it.codePointCount(0, it.length) } ?: 0
+            val windowUs = textAnimPreviewWindowUs(textAnim, glyphs)
+            engine.seekMs(startUs / 1000L, interactive = false)
+            guardPoll()
+            _state.update { it.copy(playheadUs = startUs, isPlaying = true) }
+            engine.play()
+            delay(windowUs / 1000L)
+            engine.pause()
+            _state.update { it.copy(isPlaying = false, playheadUs = startUs + windowUs) }
+        }
     }
+
+    /** Rough on-screen length of [anim]'s entrance for [glyphCount] glyphs: the
+     *  latest curve keyframe + the per-glyph stagger across all glyphs, then padded
+     *  and clamped so even a 1 ms 打字机 step stays watchable and a long stagger
+     *  doesn't run forever. Drives the one-shot 文字→动画 preview window. */
+    private fun textAnimPreviewWindowUs(
+        anim: com.example.audio_video_framework_demo.TextAnim,
+        glyphCount: Int,
+    ): Long {
+        val maxKeyUs = listOf(
+            anim.opacityKeys, anim.scaleKeys, anim.translateXKeys,
+            anim.translateYKeys, anim.rotationKeys,
+        ).flatten().maxOfOrNull { it.first } ?: 0L
+        val staggerUs = anim.staggerStepUs * (glyphCount - 1).coerceAtLeast(0)
+        return (maxKeyUs + staggerUs + 250_000L).coerceIn(800_000L, 3_000_000L)
+    }
+
+    /** The text clip the 样式/花字 tab acts on: the live session clip, else a
+     *  selected Text Clip; null when neither exists. */
+    private fun styleTargetId(): String? =
+        _state.value.editingTextClipId
+            ?: _state.value.selectedClip?.takeIf { it.isText }?.id
+
+    /** Live restyle during a drag (剪映 实时响应 + 边滑边生效): no undo push, a
+     *  THROTTLED warm reconcile updates the picture continuously. Lazily snapshots
+     *  the pre-gesture project so the matching [onSetTextStyleCommit] collapses the
+     *  whole drag into one undo. */
+    private fun onSetTextStyleLive(style: com.example.audio_video_framework_demo.TextStyle) {
+        val id = styleTargetId() ?: return
+        if (styleSessionBase == null) styleSessionBase = _state.value.project
+        // projectWithRestyle applies the style AND, for size-affecting fields only
+        // (描边/阴影/背景/发光 粗细), re-measures + rescales the dst so the 字号 holds as
+        // the picture box grows; colour/角度/对齐/间距 skip the measure (cheap).
+        setProject(projectWithRestyle(id, style))
+        // 实时调样式 热路径 (rule: native hot path > warm reconcile). Push the new
+        // style AND the (possibly rescaled) dst straight onto the live Text Clip in
+        // native and re-composite — no timeline diff at all. Both the texture
+        // re-raster and the new dst land on the same composite, so even 描边/阴影/
+        // 发光 粗细 track the finger with zero reconcile. Fall back to a warm
+        // reconcile only if the clip isn't live yet (e.g. before prepare settled).
+        val c = _state.value.project.findClip(id)
+        val pushed = c != null &&
+            engine.setClipTextStyle(id, style, c.dstX, c.dstY, c.dstW, c.dstH)
+        if (!pushed) scheduleLiveReconcile()
+    }
+
+    /** Commit a restyle (slider released / discrete swatch·switch·preset tap):
+     *  collapse the gesture into ONE undo entry (base → final), then warm-reconcile.
+     *  A discrete tap with no open Live gesture snapshots the current project as the
+     *  base, so it is still exactly one undo. */
+    private fun onSetTextStyleCommit(style: com.example.audio_video_framework_demo.TextStyle) {
+        val id = styleTargetId() ?: return
+        val base = styleSessionBase ?: _state.value.project
+        styleSessionBase = null
+        styleLiveJob?.cancel()
+        undoStack.addLast(base)
+        if (undoStack.size > MAX_HISTORY) undoStack.removeFirst()
+        redoStack.clear()
+        setProject(projectWithRestyle(id, style))
+        scheduleRebuild()
+    }
+
+    /** Apply [style] to clip [id]. The on-screen 字号 is held constant by the engine,
+     *  NOT by rescaling dst here: the Text Pass fits the decoration-independent tight
+     *  glyph box (base_rect) into dst, so outline/shadow/glow/background grow OUTSIDE
+     *  dst and the letter never moves or resizes.
+     *
+     *  An earlier version rescaled dst by a host-side re-measure of the inked box.
+     *  That was inherently jittery — the host measure (measure_text_block) and the
+     *  rasterised texture (layout_text_block + expand_to_ink_bounds) round the ink
+     *  insets independently, so the fit scale wobbled frame-to-frame while dragging
+     *  the 描边 slider. Letting the engine fit the tight box removes the measure and
+     *  the wobble entirely. */
+    private fun projectWithRestyle(
+        id: String,
+        style: com.example.audio_video_framework_demo.TextStyle,
+    ): EditProject = _state.value.project.apply(ProjectEdit.SetTextStyle(id, style))
 
     /** The rendered px size of [clip]'s text on the current project canvas, or
      *  null if it isn't a Text Clip or the engine can't measure yet. */
@@ -678,6 +808,9 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
 
     private fun onPlayPause() {
         if (!engine.isPrepared) return
+        // A manual transport action overrides any in-flight anim preview so its
+        // scheduled pause can't stop the user mid-playback.
+        previewJob?.cancel()
         val st = _state.value
         if (st.isPlaying) {
             engine.pause()
@@ -707,6 +840,7 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private fun onSeek(toUs: Long, interactive: Boolean) {
+        previewJob?.cancel()
         val clamped = toUs.coerceIn(0L, _state.value.durationUs.coerceAtLeast(0L))
         // 剪映 behaviour: scrubbing the timeline while playing pauses immediately.
         if (interactive && _state.value.isPlaying) {
@@ -746,6 +880,32 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
             delay(REBUILD_DEBOUNCE_MS)
             rebuildNow()
         }
+    }
+
+    /** COALESCING warm reconcile for live drags (剪映 实时响应, low latency): unlike
+     *  [scheduleRebuild]'s debounce (which only fires after the finger stops), this
+     *  runs a reconcile IMMEDIATELY and, while it's running, marks any newer value
+     *  dirty so it re-runs once the current pass finishes — no fixed throttle delay,
+     *  so the effect tracks the finger at the fastest rate a warm reconcile allows
+     *  and always lands on the latest value. Skips the [rebuildNow] spinner /
+     *  isPlaying churn so the preview doesn't flicker. */
+    private fun scheduleLiveReconcile() {
+        liveReconcileDirty = true
+        if (styleLiveJob?.isActive == true) return
+        styleLiveJob = viewModelScope.launch {
+            do {
+                liveReconcileDirty = false
+                reconcileLive()
+            } while (liveReconcileDirty)
+        }
+    }
+
+    private suspend fun reconcileLive() {
+        if (!engine.hasSurface) return
+        val st = _state.value
+        if (st.project.isEmpty) return
+        guardPoll()
+        withContext(Dispatchers.Default) { engine.reconcile(st.project, st.playheadUs) }
     }
 
     private suspend fun rebuildNow() {
@@ -812,10 +972,10 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
         super.onCleared()
     }
 
-    // Noto Sans SC covers Latin+CJK in one face; the single-font shaper (no v1
-    // fallback cascade, ADR-0036) then renders 中文 without tofu.
+    // Noto Sans SC Medium covers Latin+CJK in one face; the single-font shaper
+    // (no v1 fallback cascade, ADR-0036) then renders 中文 without tofu.
     private fun loadFontOrNull(app: Application): ByteArray? = try {
-        app.assets.open("fonts/NotoSansSC-Regular.ttf").use { it.readBytes() }
+        app.assets.open("fonts/NotoSansSC-Medium.ttf").use { it.readBytes() }
     } catch (_: Exception) {
         null
     }

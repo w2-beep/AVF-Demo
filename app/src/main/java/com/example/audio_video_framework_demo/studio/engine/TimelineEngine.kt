@@ -235,7 +235,9 @@ class TimelineEngine {
             durationUs = c.stillDurationUs,
             trackId = trackId,
             size = c.textSizeFrac,
-            fillRgba = c.textFillRgba,
+            // Fill colour is the single source of truth in TextStyle (ADR-0036
+            // merge); fall back to opaque white if a clip somehow lacks a style.
+            fillRgba = c.textStyle?.fillRgba ?: 0xFFFFFFFFL,
             dstX = c.dstX, dstY = c.dstY, dstW = c.dstW, dstH = c.dstH,
             style = c.textStyle,
             id = c.id,
@@ -293,6 +295,23 @@ class TimelineEngine {
         translateY: Float,
         rotationDeg: Float,
     ): Boolean = editor?.setClipTransform(id, scale, translateX, translateY, rotationDeg) ?: false
+
+    /**
+     * Live-set a Text Clip's STYLE + dst rect WITHOUT a rebuild/reconcile (剪映
+     * 实时调样式 热路径). The dst is re-pushed so size-affecting style (描边/阴影/
+     * 发光 粗细) that grows the Text Pass texture doesn't shrink the 字号. Returns
+     * false if the editor isn't prepared or the clip isn't a live Text Clip
+     * (caller falls back to a warm reconcile).
+     */
+    @Synchronized
+    fun setClipTextStyle(
+        id: String,
+        style: com.example.audio_video_framework_demo.TextStyle,
+        dstX: Float,
+        dstY: Float,
+        dstW: Float,
+        dstH: Float,
+    ): Boolean = editor?.setClipTextStyle(id, style, dstX, dstY, dstW, dstH) ?: false
 
     /**
      * Measure a Text Clip's rendered picture size in px (ADR-0003 demo Phase 2):

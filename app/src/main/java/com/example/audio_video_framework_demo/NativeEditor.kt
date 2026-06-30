@@ -213,6 +213,28 @@ class NativeEditor {
     }
 
     /**
+     * Live-set one Text Clip's STYLE by Clip Identity WITHOUT a reconcile/rebuild
+     * (剪映 实时调样式 热路径; sibling of [setClipTransform]). Stream this per
+     * slider-move so the look tracks the finger; the engine re-rasterises just
+     * that one Text Pass texture (cache miss on content+style) and re-composites.
+     * Keeps the clip's content / size / font — only STYLE fields are overwritten.
+     * The host reconciles only on commit (to settle dst for size-affecting fields
+     * and collapse one undo). Returns false if not prepared or no live Text Clip
+     * carries [id] (caller falls back to a warm reconcile).
+     */
+    fun setClipTextStyle(
+        id: String,
+        style: TextStyle,
+        dstX: Float,
+        dstY: Float,
+        dstW: Float,
+        dstH: Float,
+    ): Boolean {
+        check(handle != 0L) { "editor already released" }
+        return nativeSetClipTextStyle(handle, id, style.fillRgba, style, dstX, dstY, dstW, dstH)
+    }
+
+    /**
      * Register the default font used to rasterize Text Clips (ADR-0036). [bytes]
      * is a TTF/OTF read into memory (e.g. from an APK asset). Call before
      * [prepare] if the timeline has any Text Clip.
@@ -561,6 +583,10 @@ class NativeEditor {
     private external fun nativeSetClipTransform(
         handle: Long, id: String,
         scale: Float, translateX: Float, translateY: Float, rotationDeg: Float,
+    ): Boolean
+    private external fun nativeSetClipTextStyle(
+        handle: Long, id: String, fillRgba: Long, style: TextStyle?,
+        dstX: Float, dstY: Float, dstW: Float, dstH: Float,
     ): Boolean
     private external fun nativeSetDefaultFont(handle: Long, bytes: ByteArray): Boolean
     private external fun nativeMeasureText(

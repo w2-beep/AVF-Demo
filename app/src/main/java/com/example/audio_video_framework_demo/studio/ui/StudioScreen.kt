@@ -480,7 +480,9 @@ private fun PipPanel(onAddPipClick: () -> Unit) {
 
 // 剪映 文字面板的子页签：输入 | 动画。动画作用于当前正在编辑的文字 clip。
 private const val TEXT_TAB_INPUT = 0
-private const val TEXT_TAB_ANIM = 1
+private const val TEXT_TAB_STYLE = 1
+private const val TEXT_TAB_FANCY = 2
+private const val TEXT_TAB_ANIM = 3
 
 @Composable
 private fun TextPanel(state: StudioUiState, onIntent: (EditorIntent) -> Unit) {
@@ -511,6 +513,8 @@ private fun TextPanel(state: StudioUiState, onIntent: (EditorIntent) -> Unit) {
         Spacer(Modifier.height(12.dp))
 
         when (tab) {
+            TEXT_TAB_STYLE -> TextStyleTab(state, onIntent)
+            TEXT_TAB_FANCY -> TextFancyTab(state, onIntent)
             TEXT_TAB_ANIM -> TextAnimPicker(state, onIntent)
             else -> {
                 // 剪映: a single compact input row above the keyboard so the panel
@@ -538,6 +542,8 @@ private fun TextPanel(state: StudioUiState, onIntent: (EditorIntent) -> Unit) {
 private fun TextTabBar(selected: Int, onSelect: (Int) -> Unit) {
     Row(horizontalArrangement = Arrangement.spacedBy(20.dp)) {
         TextTab("输入", selected == TEXT_TAB_INPUT) { onSelect(TEXT_TAB_INPUT) }
+        TextTab("样式", selected == TEXT_TAB_STYLE) { onSelect(TEXT_TAB_STYLE) }
+        TextTab("花字", selected == TEXT_TAB_FANCY) { onSelect(TEXT_TAB_FANCY) }
         TextTab("动画", selected == TEXT_TAB_ANIM) { onSelect(TEXT_TAB_ANIM) }
     }
 }

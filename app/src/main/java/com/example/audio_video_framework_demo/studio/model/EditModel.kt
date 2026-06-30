@@ -89,9 +89,11 @@ data class EditClip(
     val imageUri: String? = null,
     // Text Clip (CONTEXT "Text Clip").
     val text: String? = null,
+    /** The Text Clip's whole look — fill colour, outline, shadow, background,
+     *  glow, gradient, alignment, spacing (ADR-0036). The fill colour lives HERE
+     *  ([TextStyle.fillRgba]); a Text Clip always carries a non-null style. */
     val textStyle: TextStyle? = null,
     val textSizeFrac: Float = 0.08f,
-    val textFillRgba: Long = 0xFFFFFFFFL,
     /** Per-glyph entrance animation (CONTEXT "TextAnim" / 文字动画, issue 0038):
      *  the 剪映 文字→动画 presets (打字机/弹入/上落). Empty TextAnim() = 无 (the
      *  Text Pass takes the ADR-0036 §8 static cache fast path). Staged into the

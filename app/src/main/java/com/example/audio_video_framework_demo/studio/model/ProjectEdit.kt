@@ -67,6 +67,17 @@ sealed interface ProjectEdit {
         val textAnim: com.example.audio_video_framework_demo.TextAnim,
     ) : ProjectEdit
 
+    /** Set a Text Clip's whole look (剪映 文字→样式/花字, ADR-0036): fill colour,
+     *  outline, shadow, background, glow, gradient, alignment, spacing — carried
+     *  as one [com.example.audio_video_framework_demo.TextStyle]. A pure
+     *  re-parameterisation: styling never changes clip timing → no repack;
+     *  committed via a warm Reconcile that re-adds the text clip (stable id) with
+     *  the new style, the same path as [SetText]/[SetTextAnim]. */
+    data class SetTextStyle(
+        val clipId: String,
+        val textStyle: com.example.audio_video_framework_demo.TextStyle,
+    ) : ProjectEdit
+
     /** Set a clip's static Layout transform (canvas direct manipulation,
      *  ADR-0003). A pure re-parameterisation: it never moves the clip on the
      *  timeline, so no repack is needed. */
@@ -121,6 +132,7 @@ fun EditProject.apply(edit: ProjectEdit): EditProject = when (edit) {
     is ProjectEdit.AddOverlay -> applyAddOverlay(edit)
     is ProjectEdit.SetText -> applySetText(edit)
     is ProjectEdit.SetTextAnim -> applySetTextAnim(edit)
+    is ProjectEdit.SetTextStyle -> applySetTextStyle(edit)
     is ProjectEdit.SetTransform -> applySetTransform(edit)
     is ProjectEdit.SetKeyframes -> applySetKeyframes(edit)
     is ProjectEdit.SetOpacity -> applySetOpacity(edit)
@@ -331,6 +343,15 @@ private fun EditProject.applySetTextAnim(edit: ProjectEdit.SetTextAnim): EditPro
         if (it.id == edit.clipId) it.copy(textAnim = edit.textAnim) else it
     }
     // Per-glyph animation never alters clip timing → no repack.
+    return replaceTrack(track.copy(clips = newClips))
+}
+
+private fun EditProject.applySetTextStyle(edit: ProjectEdit.SetTextStyle): EditProject {
+    val track = trackOf(edit.clipId) ?: return this
+    val newClips = track.clips.map {
+        if (it.id == edit.clipId) it.copy(textStyle = edit.textStyle) else it
+    }
+    // Styling never alters clip timing → no repack.
     return replaceTrack(track.copy(clips = newClips))
 }
 

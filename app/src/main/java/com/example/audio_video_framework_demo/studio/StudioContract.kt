@@ -101,6 +101,19 @@ sealed interface EditorIntent {
     data class SetTextAnimSelected(
         val textAnim: com.example.audio_video_framework_demo.TextAnim,
     ) : EditorIntent
+    /** Live (剪映 实时预览) restyle of the text clip being edited while a control is
+     *  dragged: streams the new look via a debounced warm Reconcile WITHOUT
+     *  pushing undo. Lazily snapshots the pre-gesture project as the undo base on
+     *  the first Live of a gesture; closed by [SetTextStyleCommit]. */
+    data class SetTextStyleLive(
+        val textStyle: com.example.audio_video_framework_demo.TextStyle,
+    ) : EditorIntent
+    /** Commit a restyle (slider released / a discrete swatch·switch tap): applies
+     *  the final [textStyle] and collapses the whole gesture into ONE undo entry
+     *  (base → final), then backfills the clip's measured box for the canvas. */
+    data class SetTextStyleCommit(
+        val textStyle: com.example.audio_video_framework_demo.TextStyle,
+    ) : EditorIntent
     object Undo : EditorIntent
     object Redo : EditorIntent
 

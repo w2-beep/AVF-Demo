@@ -2,8 +2,10 @@ package com.example.audio_video_framework_demo
 
 /**
  * TextStyle — the 剪映-basic styling of a Text Clip (ADR-0036 / 0037, issue
- * 0036): outline (描边), shadow (阴影), background (背景), alignment and spacing.
- * Passed alongside [NativeEditor.addTextClip]; `null` there means plain fill.
+ * 0036): fill (填充: 纯色/渐变), outline (描边), shadow (阴影), background (背景),
+ * glow (外发光), alignment and spacing. The single source of truth for a Text
+ * Clip's whole look; [TimelineEngine] reads [fillRgba] for addTextClip's solid
+ * fill and passes the rest as the style record.
  *
  * All MAGNITUDES are em-relative (a fraction of the type size) so they scale
  * with the text and stay resolution-independent (ADR-0037); the lone exception
@@ -12,6 +14,11 @@ package com.example.audio_video_framework_demo
  * via cached FieldIDs, mirroring [EffectInstance] (ADR-0012).
  */
 data class TextStyle(
+    // Solid fill colour 0xRRGGBBAA (单一真源, ADR-0036): the text's base colour,
+    // passed to addTextClip's fillRgba. A >=2-stop [gradientStopColors] OVERRIDES
+    // it with a gradient fill (剪映 填充: 纯色 / 渐变 are mutually exclusive in the
+    // UI). Default opaque white, the demo's previous EditClip.textFillRgba default.
+    val fillRgba: Long = 0xFFFFFFFFL,
     val outlineWidth: Float = 0.0f,            // em fraction; 0 = no outline
     val outlineRgba: Long = 0x000000FFL,       // opaque black
     val shadowEnabled: Boolean = false,

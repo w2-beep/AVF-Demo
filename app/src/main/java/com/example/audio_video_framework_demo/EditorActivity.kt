@@ -1381,13 +1381,13 @@ class EditorActivity : AppCompatActivity(), SurfaceHolder.Callback {
     private fun perGlyphPreset(idx: Int): TextAnim =
         PER_GLYPH_ANIMS.getOrElse(idx) { PER_GLYPH_ANIMS[0] }.second
 
-    // Load the bundled default font (assets/fonts/NotoSansSC-Regular.ttf) into the
-    // editor for Text Pass rasterization (ADR-0036). Noto Sans SC covers Latin+CJK
-    // in one face, so the single-font shaper (no v1 fallback cascade) renders 中文
-    // without tofu. Returns false on I/O error.
+    // Load the bundled default font (assets/fonts/NotoSansSC-Medium.ttf) into the
+    // editor for Text Pass rasterization (ADR-0036). Noto Sans SC Medium covers
+    // Latin+CJK in one face, so the single-font shaper (no v1 fallback cascade)
+    // renders 中文 without tofu. Returns false on I/O error.
     private fun registerDefaultFont(e: NativeEditor): Boolean {
         return try {
-            val bytes = assets.open("fonts/NotoSansSC-Regular.ttf").use { it.readBytes() }
+            val bytes = assets.open("fonts/NotoSansSC-Medium.ttf").use { it.readBytes() }
             e.setDefaultFont(bytes)
         } catch (ex: Exception) {
             toast("font load failed: ${ex.message}")

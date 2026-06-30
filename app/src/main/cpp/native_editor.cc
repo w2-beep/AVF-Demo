@@ -798,6 +798,37 @@ JNI_FN(jboolean, nativeSetClipTransform)(JNIEnv* env, jobject, jlong handle,
     return JNI_TRUE;
 }
 
+// Live-set one Text Clip's STYLE by Clip Identity WITHOUT a reconcile/rebuild
+// (剪映 实时调样式 热路径; sibling of nativeSetClipTransform). The host streams
+// this per slider-move so the look tracks the finger; it reconciles only on
+// commit (to settle dst for size-affecting fields + one undo). `fillRgba` is
+// 0xRRGGBBAA (long to carry the top bit); `jstyle` carries the rest of the
+// style. Returns false if not prepared or no live Text Clip carries `id`.
+JNI_FN(jboolean, nativeSetClipTextStyle)(JNIEnv* env, jobject, jlong handle,
+                                         jstring jid, jlong jfillRgba,
+                                         jobject jstyle,
+                                         jfloat jdstX, jfloat jdstY,
+                                         jfloat jdstW, jfloat jdstH) {
+    auto* h = holder_of(handle);
+    if (!h || !jid) return JNI_FALSE;
+    const char* ic = env->GetStringUTFChars(jid, nullptr);
+    std::string id = ic ? ic : "";
+    env->ReleaseStringUTFChars(jid, ic);
+    if (id.empty()) return JNI_FALSE;
+    // Marshal the Java TextStyle into a style-only TextSpec (content/size/font
+    // are left default; the engine copies STYLE fields only, keeping the live
+    // clip's content/size). Reuses the exact same mapping as nativeAddTextClip.
+    avf::TextSpec style;
+    style.fill_rgba = static_cast<std::uint32_t>(jfillRgba);
+    apply_text_style(env, jstyle, style);
+    auto r = h->editor->set_clip_text_style(id, style, jdstX, jdstY, jdstW, jdstH);
+    if (!r) {
+        LOGE("set_clip_text_style failed: %s", r.error().message().c_str());
+        return JNI_FALSE;
+    }
+    return JNI_TRUE;
+}
+
 // Registers the default font (in-memory TTF/OTF) used to rasterize Text Clips
 // (ADR-0036). Pass the raw font bytes (e.g. read from an APK asset). Must be
 // called before prepare() if the timeline has Text Clips.

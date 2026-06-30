@@ -249,5 +249,8 @@ data class EditProject(
     companion object {
         const val MAIN_VIDEO_TRACK = "track-0"
         const val TEXT_TRACK_PREFIX = "text-"
+        /** 剪映 overlay-lane cap: a clip can be stacked/moved across at most this
+         *  many text lanes; no new lane is created beyond it. */
+        const val MAX_TEXT_LANES = 5
     }
 }

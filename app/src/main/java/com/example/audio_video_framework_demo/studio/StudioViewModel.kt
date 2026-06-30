@@ -267,6 +267,13 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
             commit(p.apply(ProjectEdit.Move(intent.clipId, intent.toTimelineUs)))
             return
         }
+        // 剪映 overlay-lane cap: never mint a brand-new text lane beyond MAX_TEXT_LANES.
+        // Degrade to a plain in-lane time move so the drag still does something sane.
+        if (intent.targetTrackId == null &&
+            p.tracks.count { it.kind == TrackKind.Text } >= EditProject.MAX_TEXT_LANES) {
+            commit(p.apply(ProjectEdit.Move(intent.clipId, intent.toTimelineUs)))
+            return
+        }
         val targetId = intent.targetTrackId ?: run {
             val existing = p.tracks.map { it.id }.toSet()
             var n = p.tracks.count { it.kind == TrackKind.Text }

@@ -44,6 +44,7 @@ import com.example.audio_video_framework_demo.studio.StudioUiState
 import com.example.audio_video_framework_demo.studio.model.EditClip
 import com.example.audio_video_framework_demo.studio.model.EditTrack
 import com.example.audio_video_framework_demo.studio.model.TrackKind
+import com.example.audio_video_framework_demo.studio.model.isOverlayLane
 import kotlin.math.roundToInt
 import kotlinx.coroutines.withTimeoutOrNull
 
@@ -68,6 +69,9 @@ private const val TEXT_LANES_SHOWN = 3
 // stacked across up to this many text lanes; at the cap no "new lane" drop target
 // is offered.
 private const val MAX_TEXT_LANES = com.example.audio_video_framework_demo.studio.model.EditProject.MAX_TEXT_LANES
+// 画中画 (ADR-0006) lane cap, independent of text lanes; media drops can mint up
+// to this many Overlay lanes.
+private const val MAX_OVERLAY_LANES = com.example.audio_video_framework_demo.studio.model.EditProject.MAX_OVERLAY_LANES
 
 /**
  * 剪映-model Timeline: a fixed center playhead with content that scrolls under it
@@ -86,7 +90,10 @@ fun Timeline(
     val pps = state.pxPerSecond
     val pxPerUs = pps / 1_000_000f
     val playheadUs = state.playheadUs
-    val textTracks = remember(state.project) { state.project.tracks.filter { it.kind == TrackKind.Text } }
+    // All overlay lanes (text + 画中画 media), in project (creation) order. Both
+    // are free-positioned, stacked, cross-lane draggable, lane-capped (ADR-0006);
+    // only the main Video track is pinned/gapless and excluded here.
+    val overlayLanes = remember(state.project) { state.project.tracks.filter { it.kind.isOverlayLane } }
 
     // Latest values for gesture callbacks, so the scrub/zoom pointerInput does NOT
     // restart mid-drag (keying it on playhead/pps would cancel the live gesture
@@ -97,7 +104,7 @@ fun Timeline(
     // Fresh values for the single scrub/move arbiter (keyed on Unit so the live
     // gesture never restarts mid-drag).
     val tracksState = rememberUpdatedState(state.project.tracks)
-    val textTracksState = rememberUpdatedState(textTracks)
+    val overlayLanesState = rememberUpdatedState(overlayLanes)
     val selectedClipState = rememberUpdatedState(state.selectedClip)
 
     // Live gesture previews (committed on release so the canvas stays cheap).
@@ -133,8 +140,12 @@ fun Timeline(
     val scrollTopPx = with(density) { RulerH.toPx() + VideoH.toPx() }   // below pinned video
     val timelineHpx = with(density) { timelineH.toPx() }
     val viewportH = timelineHpx - scrollTopPx
-    val nLanes = textTracks.size
-    val newLaneSlots = if (nLanes < MAX_TEXT_LANES) 1 else 0
+    val nLanes = overlayLanes.size
+    // One extra row of scroll room for the "drop here = new lane" zone, offered
+    // while EITHER family (text / 画中画) is still below its own cap.
+    val textCount = overlayLanes.count { it.kind == TrackKind.Text }
+    val overlayCount = overlayLanes.count { it.kind == TrackKind.Overlay }
+    val newLaneSlots = if (textCount < MAX_TEXT_LANES || overlayCount < MAX_OVERLAY_LANES) 1 else 0
     val contentH = with(density) { AudioH.toPx() + LaneGap.toPx() } + (nLanes + newLaneSlots) * laneStepPx
     val maxScroll = (contentH - viewportH).coerceAtLeast(0f)
     val scrollY = laneScrollPx.coerceIn(0f, maxScroll)
@@ -175,7 +186,7 @@ fun Timeline(
                         val downUs = playheadState.value + ((down.position.x - centerX) / pxPerUs0).toLong()
                         val hit = hitTest(
                             tracksState.value, downUs, down.position.y,
-                            videoTop, videoPx, textTop - laneScrollPx, textRowPx, textTracksState.value,
+                            videoTop, videoPx, textTop - laneScrollPx, textRowPx, overlayLanesState.value,
                         )
 
                         var moveMode = false
@@ -213,10 +224,15 @@ fun Timeline(
                             haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                             draggingId = hit.id
                             dragPointerY = down.position.y
+                            // Cross-lane drag + auto-scroll apply to clips on an
+                            // OVERLAY lane (text or 画中画 media) — NOT the pinned main
+                            // video track (it stays a gapless horizontal spine).
+                            val hitOverlay = tracksState.value
+                                .firstOrNull { t -> t.clips.any { it.id == hit.id } }?.kind?.isOverlayLane == true
                             // Anchor the lifted clip to the finger (screen), captured
                             // once at lift so it stays under the finger even while the
                             // lanes auto-scroll beneath it (剪映).
-                            val srcIdx = textTracksState.value.indexOfFirst { t -> t.clips.any { it.id == hit.id } }
+                            val srcIdx = overlayLanesState.value.indexOfFirst { t -> t.clips.any { it.id == hit.id } }
                             dragClipTopPx = if (srcIdx >= 0) (textTop - laneScrollPx) + srcIdx * laneStepPx
                                 else down.position.y - textRowPx / 2f
                             var pressed = true
@@ -236,7 +252,7 @@ fun Timeline(
                                 }
                                 // Edge auto-scroll (overlay clips only): drag toward the
                                 // top/bottom of the scroll viewport to reveal more lanes.
-                                if (hit.isStill) {
+                                if (hitOverlay) {
                                     val edge = laneStepPx * 0.7f
                                     val ms = maxScrollState.value
                                     val d = when {
@@ -248,13 +264,16 @@ fun Timeline(
                                 }
                             }
                             val newStartUs = (hit.timelineStartUs + (dragOffsetPx / pxPerUs0).toLong()).coerceAtLeast(0L)
-                            // 长按换轨 (ADR-0005): only overlay (still) clips cross
-                            // lanes; the main video track stays a gapless spine.
-                            if (hit.isStill) {
+                            // 长按换轨 (ADR-0005/0006): clips on an overlay lane (text /
+                            // 画中画 media) cross lanes; the main video track stays a
+                            // gapless spine (horizontal move only).
+                            if (hitOverlay) {
                                 val finalY = dragPointerY
                                 val srcId = tracksState.value.firstOrNull { t -> t.clips.any { it.id == hit.id } }?.id
                                 // Map the finger to a lane in the CURRENT scroll position.
-                                val drop = resolveDrop(finalY, textTop - laneScrollPx, textRowPx, textTracksState.value)
+                                // Kind-aware: a media clip only lands on Overlay lanes,
+                                // a text clip only on Text lanes (ADR-0006 互不混拖).
+                                val drop = resolveDrop(finalY, textTop - laneScrollPx, textRowPx, overlayLanesState.value, hit.isText)
                                 when {
                                     drop.newLane ->
                                         onIntent(EditorIntent.MoveClipToTrack(hit.id, null, newStartUs))
@@ -330,7 +349,7 @@ fun Timeline(
                             // to it (so it can be edited / deleted); else it selects.
                             val sel = selectedClipState.value
                             val kfHit = sel?.let { s ->
-                                val (rowTop, rowH) = rowOf(s, state.project.trackOf(s.id), videoTop, videoPx, tTop, textRowPx, textTracks)
+                                val (rowTop, rowH) = rowOf(s, state.project.trackOf(s.id), videoTop, videoPx, tTop, textRowPx, overlayLanes)
                                 if (pos.y in rowTop..(rowTop + rowH)) {
                                     val tolUs = (14f / pxPerUs0).toLong()
                                     s.keyframes.mapNotNull { s.keyframeTimelineUs(it.atUs) }
@@ -343,7 +362,7 @@ fun Timeline(
                             if (kfHit != null) {
                                 onIntent(EditorIntent.Seek(kfHit, interactive = false))
                             } else {
-                                val hit = hitTest(state.project.tracks, tappedUs, pos.y, videoTop, videoPx, tTop, textRowPx, textTracks)
+                                val hit = hitTest(state.project.tracks, tappedUs, pos.y, videoTop, videoPx, tTop, textRowPx, overlayLanes)
                                 onIntent(EditorIntent.Select(hit?.id))
                             }
                         },
@@ -390,12 +409,13 @@ fun Timeline(
                     }
                 }
                 // Drop-target highlight under the lifted overlay clip.
-                if (dragging != null && state.project.findClip(dragging)?.isStill == true) {
-                    val drop = resolveDrop(dragPointerY, textTopScreen, textRowPx, textTracks)
+                if (dragging != null && state.project.trackOf(dragging)?.kind?.isOverlayLane == true) {
+                    val draggedIsText = state.project.findClip(dragging)?.isText == true
+                    val drop = resolveDrop(dragPointerY, textTopScreen, textRowPx, overlayLanes, draggedIsText)
                     val hlTop = when {
-                        drop.newLane -> textTopScreen + textTracks.size * (textRowPx + LANE_GAP_PX)
+                        drop.newLane -> textTopScreen + overlayLanes.size * (textRowPx + LANE_GAP_PX)
                         drop.trackId != null ->
-                            textTopScreen + textTracks.indexOfFirst { it.id == drop.trackId }.coerceAtLeast(0) * (textRowPx + LANE_GAP_PX)
+                            textTopScreen + overlayLanes.indexOfFirst { it.id == drop.trackId }.coerceAtLeast(0) * (textRowPx + LANE_GAP_PX)
                         else -> null
                     }
                     if (hlTop != null) {
@@ -403,21 +423,28 @@ fun Timeline(
                         drawRoundRectCompat(StudioColors.Accent.copy(alpha = 0.7f), 1.5f, hlTop, size.width - 3f, textRowPx, 6f, fill = false, stroke = 2f)
                     }
                 }
-                // Text overlay lanes. The lifted clip is anchored to the finger
-                // (dragClipTopPx + dragY) so it stays under the finger while the
-                // lanes auto-scroll beneath it.
-                textTracks.forEachIndexed { i, tt ->
+                // Overlay lanes (text + 画中画 media). The lifted clip is anchored to
+                // the finger (dragClipTopPx + dragY) so it stays under the finger
+                // while the lanes auto-scroll beneath it. Media lanes draw as a
+                // thumbnail strip (剪映), text lanes as a flat text block.
+                overlayLanes.forEachIndexed { i, tt ->
                     val top = textTopScreen + i * (textRowPx + LANE_GAP_PX)
                     for (clip in tt.sortedClips) {
                         val isDragging = clip.id == dragging
                         val dx = if (isDragging) dragOffsetPx else 0f
                         val drawTop = if (isDragging) dragClipTopPx + dragY else top
-                        drawTextClipBlock(this, clip, usToX(clip.timelineStartUs) + dx, clip.timelineDurationUs * pxPerUs, drawTop, textRowPx, state.selectedClipId == clip.id)
+                        val leftX = usToX(clip.timelineStartUs) + dx
+                        val w = clip.timelineDurationUs * pxPerUs
+                        if (tt.kind == TrackKind.Text) {
+                            drawTextClipBlock(this, clip, leftX, w, drawTop, textRowPx, state.selectedClipId == clip.id)
+                        } else {
+                            drawClipBlock(this, clip, leftX, w, drawTop, textRowPx, state.selectedClipId == clip.id, thumbnails)
+                        }
                     }
                 }
                 if (selTrackKind != null && selTrackKind != TrackKind.Video) {
                     state.selectedClip?.let { sel ->
-                        val (rowTop, rowH) = rowOf(sel, state.project.trackOf(sel.id), videoTop, videoPx, textTopScreen, textRowPx, textTracks)
+                        val (rowTop, rowH) = rowOf(sel, state.project.trackOf(sel.id), videoTop, videoPx, textTopScreen, textRowPx, overlayLanes)
                         drawSelKeyframes(sel, rowTop, rowH)
                     }
                 }
@@ -438,7 +465,7 @@ fun Timeline(
         val sel = state.selectedClip
         if (sel != null && draggingId == null) {
             val track = state.project.trackOf(sel.id)
-            val (rowTop, rowH) = rowOf(sel, track, videoTop, videoPx, textTopScreen, textRowPx, textTracks)
+            val (rowTop, rowH) = rowOf(sel, track, videoTop, videoPx, textTopScreen, textRowPx, overlayLanes)
             val baseLeft = usToX(sel.timelineStartUs)
             val baseW = sel.timelineDurationUs * pxPerUs
             val handleWpx = with(density) { HandleW.toPx() }
@@ -523,18 +550,26 @@ private fun resolveDrop(
     y: Float,
     textTop: Float,
     textRowPx: Float,
-    textTracks: List<EditTrack>,
+    overlayLanes: List<EditTrack>,
+    draggedIsText: Boolean,
 ): DropTarget {
-    textTracks.forEachIndexed { i, tt ->
+    overlayLanes.forEachIndexed { i, tt ->
         val top = textTop + i * (textRowPx + LANE_GAP_PX)
         // Include the gap above each lane in its band so the boundary between
         // lanes is never a dead zone the finger can fall into.
-        if (y in (top - LANE_GAP_PX)..(top + textRowPx)) return DropTarget(tt.id, false)
+        if (y in (top - LANE_GAP_PX)..(top + textRowPx)) {
+            // 互不混拖 (ADR-0006): a media clip only lands on an Overlay lane, a
+            // text clip only on a Text lane. A wrong-kind lane → keep source lane.
+            val sameFamily = (tt.kind == TrackKind.Text) == draggedIsText
+            return if (sameFamily) DropTarget(tt.id, false) else DropTarget(null, false)
+        }
     }
-    // Below the last text lane → a new lane (until the MAX_TEXT_LANES cap, after
-    // which there is no new-lane target); above the text region → same lane.
-    val lastBottom = textTop + textTracks.size * (textRowPx + LANE_GAP_PX)
-    return if (y > lastBottom && textTracks.size < MAX_TEXT_LANES) DropTarget(null, true)
+    // Below the last lane → a NEW lane of the dragged clip's family, until that
+    // family hits its own cap; above the region → same lane.
+    val lastBottom = textTop + overlayLanes.size * (textRowPx + LANE_GAP_PX)
+    val sameFamilyCount = overlayLanes.count { (it.kind == TrackKind.Text) == draggedIsText }
+    val cap = if (draggedIsText) MAX_TEXT_LANES else MAX_OVERLAY_LANES
+    return if (y > lastBottom && sameFamilyCount < cap) DropTarget(null, true)
     else DropTarget(null, false)
 }
 
@@ -546,13 +581,13 @@ private fun hitTest(
     videoPx: Float,
     textTop: Float,
     textRowPx: Float,
-    textTracks: List<EditTrack>,
+    overlayLanes: List<EditTrack>,
 ): EditClip? {
     if (y in videoTop..(videoTop + videoPx)) {
         return tracks.firstOrNull { it.kind == TrackKind.Video }
             ?.clips?.firstOrNull { atUs in it.timelineStartUs until it.timelineEndUs }
     }
-    textTracks.forEachIndexed { i, tt ->
+    overlayLanes.forEachIndexed { i, tt ->
         val top = textTop + i * (textRowPx + LANE_GAP_PX)
         if (y in top..(top + textRowPx)) {
             return tt.clips.firstOrNull { atUs in it.timelineStartUs until it.timelineEndUs }
@@ -568,10 +603,10 @@ private fun rowOf(
     videoPx: Float,
     textTop: Float,
     textRowPx: Float,
-    textTracks: List<EditTrack>,
+    overlayLanes: List<EditTrack>,
 ): Pair<Float, Float> {
     if (track == null || track.kind == TrackKind.Video) return videoTop to videoPx
-    val idx = textTracks.indexOfFirst { it.id == track.id }.coerceAtLeast(0)
+    val idx = overlayLanes.indexOfFirst { it.id == track.id }.coerceAtLeast(0)
     return (textTop + idx * (textRowPx + LANE_GAP_PX)) to textRowPx
 }
 

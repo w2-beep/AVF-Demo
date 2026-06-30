@@ -114,6 +114,7 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
     fun dispatch(intent: EditorIntent) {
         when (intent) {
             is EditorIntent.Import -> onImport(intent.sources)
+            is EditorIntent.ImportOverlay -> onImportOverlay(intent.sources)
             EditorIntent.SplitAtPlayhead -> onSplit()
             EditorIntent.FreezeAtPlayhead -> onFreeze()
             EditorIntent.DeleteSelected -> onDelete()
@@ -183,6 +184,49 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
         commit(_state.value.project.apply(ProjectEdit.Import(clips)))
     }
 
+    /** 画中画 (ADR-0006): import video/image sources as OVERLAY clips. Each lands
+     *  on an Overlay lane at the playhead, default-centered & scaled to 50% (dst
+     *  stays full-canvas so the source aspect-fits, then the Layout transform
+     *  shrinks it — ADR-0034). The first one is auto-selected so the canvas box is
+     *  ready to drag/scale (ADR-0003). */
+    private fun onImportOverlay(sources: List<ImportSource>) {
+        if (sources.isEmpty()) return
+        val at = _state.value.playheadUs
+        var project = _state.value.project
+        var firstId: String? = null
+        for (s in sources) {
+            val id = nextClipId()
+            if (firstId == null) firstId = id
+            val clip = if (s.isImage) {
+                EditClip(
+                    id = id,
+                    sourceUri = "",
+                    imageUri = s.path,
+                    stillDurationUs = DEFAULT_IMAGE_US,
+                    timelineStartUs = at,
+                    sourceWidth = s.width,
+                    sourceHeight = s.height,
+                    scale = OVERLAY_DEFAULT_SCALE,
+                )
+            } else {
+                EditClip(
+                    id = id,
+                    sourceUri = s.path,
+                    sourceInUs = 0L,
+                    sourceOutUs = -1L,
+                    sourceDurationUs = s.durationUs,
+                    timelineStartUs = at,
+                    sourceWidth = s.width,
+                    sourceHeight = s.height,
+                    scale = OVERLAY_DEFAULT_SCALE,
+                )
+            }
+            project = project.apply(ProjectEdit.AddOverlay(clip))
+        }
+        commit(project)
+        firstId?.let { id -> _state.update { it.copy(selectedClipId = id) } }
+    }
+
     private fun onSplit() {
         val st = _state.value
         val target = st.selectedClip?.takeIf { it.timelineStartUs < st.playheadUs && st.playheadUs < it.timelineEndUs }
@@ -231,8 +275,18 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
 
     private fun onDuplicate() {
         val sel = selected() ?: return
+        // Duplicate stays on the SAME track family as the source: a main-track
+        // clip appends to the gapless main track (Import); a text / 画中画 overlay
+        // clip is re-added onto an overlay lane (AddText / AddOverlay) — placed at
+        // the original's end so it lands back on the same lane (no overlap).
+        val kind = _state.value.project.trackOf(sel.id)?.kind
         val copy = sel.copy(id = nextClipId(), timelineStartUs = sel.timelineEndUs)
-        commit(_state.value.project.apply(ProjectEdit.Import(listOf(copy))))
+        val edit = when (kind) {
+            TrackKind.Text -> ProjectEdit.AddText(copy)
+            TrackKind.Overlay -> ProjectEdit.AddOverlay(copy)
+            else -> ProjectEdit.Import(listOf(copy))
+        }
+        commit(_state.value.project.apply(edit))
     }
 
     /** A fresh Text Clip at [atUs] with the demo's default style/placement. */
@@ -267,18 +321,27 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
             commit(p.apply(ProjectEdit.Move(intent.clipId, intent.toTimelineUs)))
             return
         }
-        // 剪映 overlay-lane cap: never mint a brand-new text lane beyond MAX_TEXT_LANES.
+        // The dragged clip's kind picks the overlay-lane family it can mint into:
+        // a text clip → Text lanes (MAX_TEXT_LANES); any media clip (video/image
+        // 画中画) → Overlay lanes (MAX_OVERLAY_LANES). Media never mints a Text
+        // lane and vice-versa — the two families don't mix (ADR-0006).
+        val dragged = p.findClip(intent.clipId)!!
+        val isText = dragged.isText
+        val laneKind = if (isText) TrackKind.Text else TrackKind.Overlay
+        val laneCap = if (isText) EditProject.MAX_TEXT_LANES else EditProject.MAX_OVERLAY_LANES
+        val lanePrefix = if (isText) EditProject.TEXT_TRACK_PREFIX else EditProject.OVERLAY_TRACK_PREFIX
+        // 剪映 overlay-lane cap: never mint a brand-new lane beyond the cap.
         // Degrade to a plain in-lane time move so the drag still does something sane.
         if (intent.targetTrackId == null &&
-            p.tracks.count { it.kind == TrackKind.Text } >= EditProject.MAX_TEXT_LANES) {
+            p.tracks.count { it.kind == laneKind } >= laneCap) {
             commit(p.apply(ProjectEdit.Move(intent.clipId, intent.toTimelineUs)))
             return
         }
         val targetId = intent.targetTrackId ?: run {
             val existing = p.tracks.map { it.id }.toSet()
-            var n = p.tracks.count { it.kind == TrackKind.Text }
-            var id = EditProject.TEXT_TRACK_PREFIX + n
-            while (id in existing) { n++; id = EditProject.TEXT_TRACK_PREFIX + n }
+            var n = p.tracks.count { it.kind == laneKind }
+            var id = lanePrefix + n
+            while (id in existing) { n++; id = lanePrefix + n }
             id
         }
         commit(p.apply(ProjectEdit.MoveToTrack(intent.clipId, targetId, intent.toTimelineUs)))
@@ -765,6 +828,9 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
         private const val DEFAULT_TEXT_US = 3_000_000L
         private const val DEFAULT_FREEZE_US = 3_000_000L
         private const val DEFAULT_IMAGE_US = 3_000_000L
+        /** 画中画 (ADR-0006) default Layout transform scale: a new overlay clip
+         *  spawns centered at half size over the full-canvas aspect-fit. */
+        private const val OVERLAY_DEFAULT_SCALE = 0.5f
         private const val END_EPSILON_US = 200_000L
         const val MIN_PPS = 20f
         const val MAX_PPS = 320f

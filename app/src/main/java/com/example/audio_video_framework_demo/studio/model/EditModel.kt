@@ -14,9 +14,17 @@ import com.example.audio_video_framework_demo.TextStyle
  * JNI add* overloads); transport converts to ms at the boundary.
  */
 
-/** A layer in the Timeline. Audio is carried by Video clips, so v1 models only
- *  Video tracks (main media) and Text tracks (stacked text overlays). */
-enum class TrackKind { Video, Text }
+/** A layer in the Timeline. Audio is carried by Video clips. Three kinds:
+ *  - [Video]   main media — the single gapless main track (track-0);
+ *  - [Text]    stacked text overlays (剪映 文本轨道);
+ *  - [Overlay] stacked video/image overlays (剪映 画中画, ADR-0006).
+ *  [Text] and [Overlay] are both "overlay lanes": free-positioned, auto-stacked
+ *  on time overlap, cross-lane draggable, lane-capped — see [TrackKind.isOverlayLane]. */
+enum class TrackKind { Video, Text, Overlay }
+
+/** Both Text and Overlay are overlay lanes (free placement, stacking, lane cap,
+ *  cross-lane drag); only the main Video track is gapless. */
+val TrackKind.isOverlayLane: Boolean get() = this == TrackKind.Text || this == TrackKind.Overlay
 
 /**
  * A 剪映-style GROUPED Keyframe (demo ADR-0004): one anchor carrying a snapshot of
@@ -239,6 +247,10 @@ data class EditProject(
     val mainVideoTrack: EditTrack?
         get() = tracks.firstOrNull { it.kind == TrackKind.Video }
 
+    val textTracks: List<EditTrack> get() = tracks.filter { it.kind == TrackKind.Text }
+
+    val overlayTracks: List<EditTrack> get() = tracks.filter { it.kind == TrackKind.Overlay }
+
     val allClips: List<EditClip> get() = tracks.flatMap { it.clips }
 
     fun findClip(clipId: String): EditClip? = allClips.firstOrNull { it.id == clipId }
@@ -249,8 +261,14 @@ data class EditProject(
     companion object {
         const val MAIN_VIDEO_TRACK = "track-0"
         const val TEXT_TRACK_PREFIX = "text-"
+        const val OVERLAY_TRACK_PREFIX = "overlay-"
         /** 剪映 overlay-lane cap: a clip can be stacked/moved across at most this
          *  many text lanes; no new lane is created beyond it. */
         const val MAX_TEXT_LANES = 5
+        /** 画中画 (Overlay) lane cap (ADR-0006). Lower than text: each video PiP
+         *  lane costs ~3× MediaCodec decoders (ADR-0008), so cap to keep main +
+         *  PiP video tracks within the device's hardware decoder budget. Image
+         *  PiP uses the Image Pass (no decoder) and is not bound by this. */
+        const val MAX_OVERLAY_LANES = 3
     }
 }

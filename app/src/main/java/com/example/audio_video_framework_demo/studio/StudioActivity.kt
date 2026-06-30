@@ -34,6 +34,12 @@ class StudioActivity : ComponentActivity() {
     // only in how the file is probed and which clip kind the ViewModel builds.
     private var importingImage = false
 
+    // Set just before launching the 画中画 picker (ADR-0006): the pick is routed to
+    // EditorIntent.ImportOverlay (an Overlay lane) instead of Import (main track).
+    // The 画中画 browse allows BOTH video and image, so [importingImage] is derived
+    // from the picked file's MIME type rather than the launch site.
+    private var importingOverlay = false
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         // Edge-to-edge so the soft keyboard is reported as a WindowInsets.ime inset
@@ -48,7 +54,13 @@ class StudioActivity : ComponentActivity() {
         picker = MediaSourcePicker(this)
         picker.callback = object : MediaSourcePicker.Callback {
             override fun onPicked(displayName: String, fd: Int) {
-                val asImage = importingImage
+                val asOverlay = importingOverlay
+                // For 画中画 the browse allows both kinds, so derive image-ness from
+                // the picked file's MIME; the main-track flows set [importingImage].
+                val asImage = if (asOverlay)
+                    picker.pickedMimeType?.startsWith("image/") == true
+                else
+                    importingImage
                 lifecycleScope.launch {
                     // An Image Clip decodes LAZILY in the native Image Pass, after
                     // the picker's fd is gone — so it needs a REAL absolute path,
@@ -61,19 +73,17 @@ class StudioActivity : ComponentActivity() {
                     val probed = withContext(Dispatchers.IO) {
                         if (asImage) probeImage(path) else probe(path)
                     }
+                    val source = ImportSource(
+                        path = path,
+                        durationUs = if (probed.durationUs > 0) probed.durationUs else EditClip.DEFAULT_CLIP_US,
+                        displayName = displayName,
+                        width = probed.width,
+                        height = probed.height,
+                        isImage = asImage,
+                    )
                     vm.dispatch(
-                        EditorIntent.Import(
-                            listOf(
-                                ImportSource(
-                                    path = path,
-                                    durationUs = if (probed.durationUs > 0) probed.durationUs else EditClip.DEFAULT_CLIP_US,
-                                    displayName = displayName,
-                                    width = probed.width,
-                                    height = probed.height,
-                                    isImage = asImage,
-                                ),
-                            ),
-                        ),
+                        if (asOverlay) EditorIntent.ImportOverlay(listOf(source))
+                        else EditorIntent.Import(listOf(source)),
                     )
                 }
             }
@@ -88,13 +98,22 @@ class StudioActivity : ComponentActivity() {
                     onSurfaceAvailable = vm::onSurfaceAvailable,
                     onSurfaceDestroyed = vm::onSurfaceDestroyed,
                     onImportClick = {
+                        importingOverlay = false
                         importingImage = false
                         picker.requestRuntimePermissionsIfNeeded()
                         picker.launchBrowse()
                     },
                     onImportImageClick = {
+                        importingOverlay = false
                         importingImage = true
                         picker.launchBrowse(arrayOf("image/*"))
+                    },
+                    onAddPipClick = {
+                        // 画中画: pick a video OR image; onPicked derives the kind from
+                        // the MIME and routes to EditorIntent.ImportOverlay.
+                        importingOverlay = true
+                        picker.requestRuntimePermissionsIfNeeded()
+                        picker.launchBrowse(arrayOf("video/*", "image/*"))
                     },
                     onBack = { finish() },
                 )

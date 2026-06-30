@@ -5,6 +5,7 @@ import androidx.compose.material.icons.filled.Animation
 import androidx.compose.material.icons.filled.AspectRatio
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.ContentCut
+import androidx.compose.material.icons.filled.PictureInPicture
 import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material.icons.filled.TextFields
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -25,6 +26,7 @@ data class StudioTool(
 object StudioTools {
     const val EDIT = "edit"
     const val TEXT = "text"
+    const val PIP = "pip"
     const val SPEED = "speed"
     const val EFFECT = "effect"
     const val TRANSITION = "transition"
@@ -33,6 +35,7 @@ object StudioTools {
     val all: List<StudioTool> = listOf(
         StudioTool(EDIT, "剪辑", Icons.Filled.ContentCut),
         StudioTool(TEXT, "文字", Icons.Filled.TextFields),
+        StudioTool(PIP, "画中画", Icons.Filled.PictureInPicture),
         StudioTool(SPEED, "变速", Icons.Filled.Speed),
         StudioTool(EFFECT, "特效", Icons.Filled.AutoAwesome, placeholder = true),
         StudioTool(TRANSITION, "转场", Icons.Filled.Animation, placeholder = true),

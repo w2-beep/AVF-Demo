@@ -90,6 +90,11 @@ class MediaSourcePicker(
 
     val pickedDisplayName: String? get() = displayName
 
+    /** MIME type of the last picked file (e.g. "image/jpeg", "video/mp4"), or null
+     *  if unknown. Lets a caller that picks BOTH images and videos in one browse
+     *  (画中画) tell which clip kind to build. */
+    val pickedMimeType: String? get() = pickedUri?.let { host.contentResolver.getType(it) }
+
     /**
      * Copy the last picked file into the app cache dir and return its REAL
      * absolute path (e.g. "/data/.../cache/images/photo.jpg"), or null on

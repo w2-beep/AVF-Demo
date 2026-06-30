@@ -6,6 +6,7 @@ import android.view.SurfaceView
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.Arrangement
@@ -76,6 +77,7 @@ fun StudioScreen(
     onSurfaceDestroyed: () -> Unit,
     onImportClick: () -> Unit,
     onImportImageClick: () -> Unit,
+    onAddPipClick: () -> Unit,
     onBack: () -> Unit,
 ) {
     val snackbar = remember { SnackbarHostState() }
@@ -207,7 +209,7 @@ fun StudioScreen(
         // the preview keeps its size. TEXT included: its keyboard pans the window
         // (adjustPan), it doesn't resize the canvas.
         if (state.activeTool != null) {
-            ToolOverlay(state, onIntent)
+            ToolOverlay(state, onIntent, onAddPipClick)
         }
         }
     }
@@ -410,7 +412,11 @@ private fun PanelHeader(label: String, onDone: () -> Unit) {
 }
 
 @Composable
-private fun BoxScope.ToolOverlay(state: StudioUiState, onIntent: (EditorIntent) -> Unit) {
+private fun BoxScope.ToolOverlay(
+    state: StudioUiState,
+    onIntent: (EditorIntent) -> Unit,
+    onAddPipClick: () -> Unit,
+) {
     val toolId = state.activeTool ?: return
     val label = StudioTools.all.firstOrNull { it.id == toolId }?.label ?: ""
     Column(
@@ -419,6 +425,15 @@ private fun BoxScope.ToolOverlay(state: StudioUiState, onIntent: (EditorIntent) 
             .fillMaxWidth()
             .clip(RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp))
             .background(StudioColors.Surface)
+            // Swallow taps that land on the panel's empty areas so they don't fall
+            // THROUGH to the bottom toolbar behind this floating panel (tapping in
+            // e.g. the 特效 page must not hit the 转场 button underneath). The panel's
+            // own controls still work — child buttons/sliders consume their events
+            // first; this no-op only claims the leftover blank space. No ripple.
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+            ) {}
             // Float the whole panel (incl. its text field) above the soft keyboard.
             // The window itself does NOT move/resize (adjustNothing + edge-to-edge),
             // so the canvas above stays put — the keyboard just overlays the bottom.
@@ -428,6 +443,7 @@ private fun BoxScope.ToolOverlay(state: StudioUiState, onIntent: (EditorIntent) 
         when (toolId) {
             StudioTools.EDIT -> EditPanel(state, onIntent)
             StudioTools.TEXT -> TextPanel(state, onIntent)
+            StudioTools.PIP -> PipPanel(onAddPipClick)
             StudioTools.SPEED -> SpeedPanel(state, onIntent)
             StudioTools.EFFECT, StudioTools.TRANSITION, StudioTools.RATIO -> PlaceholderPanel(toolId)
         }
@@ -442,6 +458,22 @@ private fun EditPanel(state: StudioUiState, onIntent: (EditorIntent) -> Unit) {
             PanelAction(Icons.Filled.AcUnit, "定格") { onIntent(EditorIntent.FreezeAtPlayhead) }
             PanelAction(Icons.Filled.Delete, "删除", enabled = state.selectedClipId != null) { onIntent(EditorIntent.DeleteSelected) }
             PanelAction(Icons.Filled.ContentCopy, "复制", enabled = state.selectedClipId != null) { onIntent(EditorIntent.DuplicateSelected) }
+        }
+    }
+}
+
+/** 画中画 (ADR-0006) panel: 「新增画中画」 launches the system media picker (video
+ *  + image); the pick lands on an Overlay lane at the playhead, centered & scaled
+ *  to 50%, auto-selected. Per-clip operations (分割/删除/复制 …) are NOT duplicated
+ *  here — they all live under the 剪辑 tool, which acts on the selected clip
+ *  regardless of which lane it's on. */
+@Composable
+private fun PipPanel(onAddPipClick: () -> Unit) {
+    PanelContainer {
+        Button(onClick = onAddPipClick) {
+            Icon(Icons.Filled.Add, contentDescription = null)
+            Spacer(Modifier.width(6.dp))
+            Text("新增画中画")
         }
     }
 }

@@ -175,10 +175,18 @@ class TimelineEngine {
         return true
     }
 
-    // Add every track's clips in z-order (Video below Text). The editor auto-
-    // declares a Video track on first clip; text clips ride video tracks.
+    // Add every track's clips in z-order (declaration order = z, bottom→top,
+    // editor.cc:60): main Video below, then Overlay media (画中画), then Text on
+    // top. The editor auto-declares a Video-role track on first clip id; overlay
+    // and text clips ride their own such tracks (ADR-0006/0008).
     private fun addAll(e: NativeEditor, project: EditProject): Boolean {
-        val ordered = project.tracks.sortedBy { if (it.kind == TrackKind.Video) 0 else 1 }
+        val ordered = project.tracks.sortedBy {
+            when (it.kind) {
+                TrackKind.Video -> 0
+                TrackKind.Overlay -> 1
+                TrackKind.Text -> 2
+            }
+        }
         for (track in ordered) {
             for (clip in track.sortedClips) {
                 if (!addClip(e, track.id, clip)) return false

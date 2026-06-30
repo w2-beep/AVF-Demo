@@ -58,6 +58,11 @@ data class StudioUiState(
 sealed interface EditorIntent {
     // --- project edits (commit -> rebuild) ---
     data class Import(val sources: List<ImportSource>) : EditorIntent
+    /** 画中画 (ADR-0006): import video/image sources as OVERLAY clips — placed on
+     *  an [com.example.audio_video_framework_demo.studio.model.TrackKind.Overlay]
+     *  lane at the playhead, centered & scaled to 50%, then auto-selected — rather
+     *  than appended to the gapless main track like [Import]. */
+    data class ImportOverlay(val sources: List<ImportSource>) : EditorIntent
     object SplitAtPlayhead : EditorIntent
     /** Freeze (定格): insert a still of the frame under the playhead into the clip. */
     object FreezeAtPlayhead : EditorIntent

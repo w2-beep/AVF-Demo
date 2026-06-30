@@ -1,6 +1,7 @@
 package com.example.audio_video_framework_demo.studio.model
 
 import com.example.audio_video_framework_demo.studio.model.EditProject.Companion.MAIN_VIDEO_TRACK
+import com.example.audio_video_framework_demo.studio.model.EditProject.Companion.OVERLAY_TRACK_PREFIX
 import com.example.audio_video_framework_demo.studio.model.EditProject.Companion.TEXT_TRACK_PREFIX
 
 /**
@@ -45,6 +46,12 @@ sealed interface ProjectEdit {
 
     /** Add a pre-formed Text Clip; placed on a text track at its timelineStart. */
     data class AddText(val clip: EditClip) : ProjectEdit
+
+    /** Add a pre-formed overlay media (画中画, ADR-0006) clip — a video or image
+     *  Clip placed on an [TrackKind.Overlay] lane at its timelineStart. Mirrors
+     *  [AddText]: reuses a non-overlapping overlay lane or mints a new one when
+     *  the clip would overlap; capped at [EditProject.MAX_OVERLAY_LANES]. */
+    data class AddOverlay(val clip: EditClip) : ProjectEdit
 
     /** Set a Text Clip's content (剪映 live 逐字编辑). A pure re-parameterisation:
      *  the still duration is unchanged, so it never alters timing → no repack. */
@@ -111,6 +118,7 @@ fun EditProject.apply(edit: ProjectEdit): EditProject = when (edit) {
     is ProjectEdit.Trim -> applyTrim(edit)
     is ProjectEdit.SetSpeed -> applySetSpeed(edit)
     is ProjectEdit.AddText -> applyAddText(edit)
+    is ProjectEdit.AddOverlay -> applyAddOverlay(edit)
     is ProjectEdit.SetText -> applySetText(edit)
     is ProjectEdit.SetTextAnim -> applySetTextAnim(edit)
     is ProjectEdit.SetTransform -> applySetTransform(edit)
@@ -233,9 +241,10 @@ private fun EditProject.applyDelete(edit: ProjectEdit.Delete): EditProject {
     val track = trackOf(edit.clipId) ?: return this
     val remaining = track.clips.filterNot { it.id == edit.clipId }
     val updated = repackedVideo(track.copy(clips = remaining))
-    // Drop now-empty text tracks so the lane disappears; keep the main video track.
+    // Drop now-empty overlay lanes (text / 画中画) so the lane disappears; keep
+    // the main video track.
     val cleaned = tracks.map { if (it.id == updated.id) updated else it }
-        .filterNot { it.kind == TrackKind.Text && it.clips.isEmpty() }
+        .filterNot { it.kind.isOverlayLane && it.clips.isEmpty() }
     return copy(tracks = cleaned)
 }
 
@@ -270,13 +279,15 @@ private fun EditProject.applyMoveToTrack(edit: ProjectEdit.MoveToTrack): EditPro
         }
     } else {
         // Mint the new lane (kind inferred from the clip; appended = top z, the
-        // same convention as applyAddText).
-        val kind = if (clip.isText) TrackKind.Text else TrackKind.Video
+        // same convention as applyAddText/applyAddOverlay). A text clip mints a
+        // Text lane; any media clip (video/image PiP) mints an Overlay lane —
+        // never a Video lane, which would get gaplessly repacked (ADR-0006).
+        val kind = if (clip.isText) TrackKind.Text else TrackKind.Overlay
         tracksWithoutClip + EditTrack(edit.targetTrackId, kind, listOf(clip))
     }
     // Drop the source lane if it emptied and is not the main video track.
     return copy(tracks = placed.filterNot {
-        it.kind == TrackKind.Text && it.clips.isEmpty()
+        it.kind.isOverlayLane && it.clips.isEmpty()
     })
 }
 
@@ -386,5 +397,30 @@ private fun EditProject.applyAddText(edit: ProjectEdit.AddText): EditProject {
     } else {
         val newId = TEXT_TRACK_PREFIX + textTracks.size
         copy(tracks = tracks + EditTrack(newId, TrackKind.Text, listOf(clip)))
+    }
+}
+
+private fun EditProject.applyAddOverlay(edit: ProjectEdit.AddOverlay): EditProject {
+    val clip = edit.clip
+    val s = clip.timelineStartUs
+    val e = clip.timelineEndUs
+    val overlayTracks = tracks.filter { it.kind == TrackKind.Overlay }
+    // Reuse an Overlay lane where the new clip does not overlap any existing clip.
+    val host = overlayTracks.firstOrNull { t ->
+        t.clips.none { it.timelineStartUs < e && s < it.timelineEndUs }
+    }
+    return when {
+        host != null -> replaceTrack(host.copy(clips = host.clips + clip))
+        // Cap reached: stack on the least-bad lane anyway would overlap; instead
+        // place it on the last lane (free placement still allowed) — but never
+        // mint beyond the cap. Falls back to appending onto the newest lane.
+        overlayTracks.size >= EditProject.MAX_OVERLAY_LANES -> {
+            val last = overlayTracks.last()
+            replaceTrack(last.copy(clips = last.clips + clip))
+        }
+        else -> {
+            val newId = OVERLAY_TRACK_PREFIX + overlayTracks.size
+            copy(tracks = tracks + EditTrack(newId, TrackKind.Overlay, listOf(clip)))
+        }
     }
 }

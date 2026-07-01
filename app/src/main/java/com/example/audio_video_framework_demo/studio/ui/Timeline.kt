@@ -1,6 +1,9 @@
 package com.example.audio_video_framework_demo.studio.ui
 
 import android.graphics.Paint
+import androidx.compose.animation.core.AnimationState
+import androidx.compose.animation.core.animateDecay
+import androidx.compose.animation.rememberSplineBasedDecay
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.awaitEachGesture
@@ -12,14 +15,17 @@ import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
@@ -34,8 +40,10 @@ import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChanged
+import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
@@ -46,6 +54,8 @@ import com.example.audio_video_framework_demo.studio.model.EditTrack
 import com.example.audio_video_framework_demo.studio.model.TrackKind
 import com.example.audio_video_framework_demo.studio.model.isOverlayLane
 import kotlin.math.roundToInt
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 
 private val RulerH = 26.dp
@@ -53,7 +63,6 @@ private val RulerH = 26.dp
 // estate — the old 58dp strip left almost no room under one text lane, making it
 // hard to drag a text clip down to another lane / a new lane.
 private val VideoH = 44.dp
-private val AudioH = 16.dp
 private val TextRowH = 32.dp
 private val HandleW = 18.dp
 private val LaneGap = 6.dp
@@ -121,6 +130,14 @@ fun Timeline(
     // clip toward an edge (剪映).
     var laneScrollPx by remember { mutableStateOf(0f) }
 
+    // Scrub fling (剪映-style inertial timeline scroll): on a flick release the
+    // playhead keeps seeking with decaying velocity instead of stopping dead
+    // (drag was 1:1 finger→seek, which felt like it "滑不远"). A fresh touch-down
+    // cancels the running fling (tap-to-stop), like 剪映.
+    val flingScope = rememberCoroutineScope()
+    val flingDecay = rememberSplineBasedDecay<Float>()
+    var flingJob by remember { mutableStateOf<Job?>(null) }
+
     val haptic = LocalHapticFeedback.current
 
     // FIXED height (剪映): ruler + video + audio + room for TEXT_LANES_SHOWN text
@@ -130,7 +147,7 @@ fun Timeline(
     // shrink the (weight) preview above ("点文字画布缩小一点"). Beyond the shown
     // lanes content just clips; typical projects use 1–2 overlay lanes.
     val laneStep = TextRowH + with(density) { LANE_GAP_PX.toDp() }
-    val timelineH = RulerH + VideoH + AudioH + LaneGap + laneStep * TEXT_LANES_SHOWN + 6.dp
+    val timelineH = RulerH + VideoH + LaneGap + laneStep * TEXT_LANES_SHOWN + 6.dp
 
     // Vertical scroll model for the below-video region. All heights are constant
     // (fixed dp × stable density) EXCEPT the content height, which grows with the
@@ -146,7 +163,7 @@ fun Timeline(
     val textCount = overlayLanes.count { it.kind == TrackKind.Text }
     val overlayCount = overlayLanes.count { it.kind == TrackKind.Overlay }
     val newLaneSlots = if (textCount < MAX_TEXT_LANES || overlayCount < MAX_OVERLAY_LANES) 1 else 0
-    val contentH = with(density) { AudioH.toPx() + LaneGap.toPx() } + (nLanes + newLaneSlots) * laneStepPx
+    val contentH = with(density) { LaneGap.toPx() } + (nLanes + newLaneSlots) * laneStepPx
     val maxScroll = (contentH - viewportH).coerceAtLeast(0f)
     val scrollY = laneScrollPx.coerceIn(0f, maxScroll)
     val maxScrollState = rememberUpdatedState(maxScroll)
@@ -157,15 +174,55 @@ fun Timeline(
         val rulerPx = with(density) { RulerH.toPx() }
         val videoTop = rulerPx
         val videoPx = with(density) { VideoH.toPx() }
-        val audioTop = videoTop + videoPx
-        val audioPx = with(density) { AudioH.toPx() }
-        val textTop = audioTop + audioPx + with(density) { LaneGap.toPx() }
+        // Overlay lanes (text / 画中画) sit directly under the pinned main-video
+        // band (剪映: the main track shows ONLY thumbnails; there is no permanent
+        // audio lane glued under it — audio becomes its own track only after 音频
+        // 分离). This also removes the second Compose layer that visibly desynced
+        // from the engine's thumbnail surface during a scrub (#3).
+        val textTop = videoTop + videoPx + with(density) { LaneGap.toPx() }
         val textRowPx = with(density) { TextRowH.toPx() }
-        // On-screen tops of the scrollable region (content top minus scroll).
-        val audioTopScreen = audioTop - scrollY
         val textTopScreen = textTop - scrollY
 
+        // Report the VISIBLE timeline range + zoom to the engine so it fills each
+        // track's Filmstrip Cache at the matching Thumbnail Ladder rung (ADR-0044).
+        // Fixed-center model: the window is playhead ± the on-screen half-widths.
+        // Debounced (120ms): keying on playhead/pps/width relaunches on every
+        // scrub/zoom tick and the delay coalesces the burst into one report.
+        if (widthPx > 0f && pxPerUs > 0f) {
+            LaunchedEffect(playheadUs, pps, widthPx) {
+                kotlinx.coroutines.delay(120L)
+                val leftUs = (centerX / pxPerUs).toLong()
+                val rightUs = ((widthPx - centerX) / pxPerUs).toLong()
+                val loUs = (playheadUs - leftUs).coerceAtLeast(0L)
+                val hiUs = playheadUs + rightUs
+                onIntent(EditorIntent.SetFilmstripView(loUs, hiUs, pps))
+            }
+        }
+
+        // Push the Filmstrip render center immediately (un-debounced) on every
+        // playhead change (ADR-0044): the engine locks the strip to this, so it
+        // tracks the ruler with zero latency during a scrub. Cheap synchronous
+        // hop (VM → JNI → Compositor mutex); the debounced view above only steers
+        // which range gets FILLED.
+        LaunchedEffect(playheadUs) {
+            onIntent(EditorIntent.SetFilmstripCenter(playheadUs))
+        }
+
         fun usToX(us: Long) = centerX + (us - playheadUs) * pxPerUs
+
+        // Filmstrip Surface (ADR-0044): the engine's SECOND GL output window, laid
+        // over the main-video band. setZOrderOnTop(true) composites it ABOVE the
+        // Canvas clip fills (so engine-drawn thumbnails are visible), while the
+        // Canvas — added AFTER this in the Box — keeps ALL pointer input, so the
+        // timeline scrub/zoom/move gestures are unaffected. v1 clears a debug
+        // colour to prove the host Surface → engine GL → present pipeline.
+        FilmstripSurface(
+            onIntent = onIntent,
+            modifier = Modifier
+                .offset { IntOffset(0, videoTop.roundToInt()) }
+                .fillMaxWidth()
+                .height(VideoH),
+        )
 
         Canvas(
             modifier = Modifier
@@ -182,6 +239,9 @@ fun Timeline(
                 .pointerInput(Unit) {
                     awaitEachGesture {
                         val down = awaitFirstDown(requireUnconsumed = false)
+                        // Tap-to-stop: a new touch halts an in-flight scrub fling.
+                        flingJob?.cancel()
+                        flingJob = null
                         val pxPerUs0 = ppsState.value / 1_000_000f
                         val downUs = playheadState.value + ((down.position.x - centerX) / pxPerUs0).toLong()
                         val hit = hitTest(
@@ -291,6 +351,10 @@ fun Timeline(
                         } else {
                             var liveUs = playheadState.value
                             var moved = false
+                            var zoomed = false   // a pinch happened → no scrub fling
+                            // Velocity of the horizontal scrub, sampled from the primary
+                            // pointer, to seed the release fling (剪映 inertial scroll).
+                            val velocityTracker = VelocityTracker()
                             // Axis lock: below the pinned video strip a vertical-dominant
                             // swipe scrolls the overlay lanes; otherwise the gesture seeks
                             // (horizontal pan) or zooms (pinch). 剪映 上下滑动切轨.
@@ -304,6 +368,7 @@ fun Timeline(
                                 val zoom = event.calculateZoom()
                                 if (zoom != 1f) {
                                     axis = 1
+                                    zoomed = true
                                     onIntent(EditorIntent.SetZoom((ppsState.value * zoom).coerceIn(20f, 320f)))
                                 }
                                 val pan = event.calculatePan()
@@ -328,12 +393,50 @@ fun Timeline(
                                             .coerceIn(0L, durationState.value.coerceAtLeast(0L))
                                         onIntent(EditorIntent.Seek(liveUs, interactive = true))
                                         moved = true
+                                        val pc = event.changes.firstOrNull { it.id == down.id }
+                                            ?: event.changes.firstOrNull { it.pressed }
+                                        if (pc != null) velocityTracker.addPosition(pc.uptimeMillis, pc.position)
                                         event.changes.forEach { if (it.positionChanged()) it.consume() }
                                     }
                                 }
                                 pressed = event.changes.any { it.pressed }
                             }
-                            if (moved) onIntent(EditorIntent.Seek(liveUs, interactive = false))
+                            if (moved) {
+                                // 剪映-style fling: keep seeking with decaying velocity so a
+                                // flick travels far. Only for a horizontal scrub (not a
+                                // pinch), and only above a small threshold so a slow release
+                                // still lands crisply. The animation emits interactive seeks
+                                // and commits a final discrete seek when it settles / a new
+                                // touch cancels it.
+                                val velX = if (zoomed) 0f else velocityTracker.calculateVelocity().x
+                                if (kotlin.math.abs(velX) > 80f) {
+                                    val durUs = durationState.value.coerceAtLeast(0L)
+                                    flingJob?.cancel()
+                                    flingJob = flingScope.launch {
+                                        var settledUs = liveUs
+                                        var last = 0f
+                                        try {
+                                            AnimationState(
+                                                initialValue = 0f,
+                                                initialVelocity = velX,
+                                            ).animateDecay(flingDecay) {
+                                                val delta = value - last
+                                                last = value
+                                                val curPxPerUs = ppsState.value / 1_000_000f
+                                                val next = (settledUs - (delta / curPxPerUs).toLong())
+                                                    .coerceIn(0L, durUs)
+                                                settledUs = next
+                                                onIntent(EditorIntent.Seek(next, interactive = true))
+                                                if (next <= 0L || next >= durUs) cancelAnimation()
+                                            }
+                                        } finally {
+                                            onIntent(EditorIntent.Seek(settledUs, interactive = false))
+                                        }
+                                    }
+                                } else {
+                                    onIntent(EditorIntent.Seek(liveUs, interactive = false))
+                                }
+                            }
                         }
                     }
                 }
@@ -393,7 +496,7 @@ fun Timeline(
             state.project.mainVideoTrack?.let { vt ->
                 for (clip in vt.sortedClips) {
                     val dx = if (clip.id == dragging) dragOffsetPx else 0f
-                    drawClipBlock(this, clip, usToX(clip.timelineStartUs) + dx, clip.timelineDurationUs * pxPerUs, videoTop, videoPx, state.selectedClipId == clip.id, thumbnails)
+                    drawClipBlock(this, clip, usToX(clip.timelineStartUs) + dx, clip.timelineDurationUs * pxPerUs, videoTop, videoPx, state.selectedClipId == clip.id, thumbnails, engineOwnsThumbs = true)
                 }
             }
             if (selTrackKind == TrackKind.Video) {
@@ -403,11 +506,6 @@ fun Timeline(
             // SCROLLABLE region below the video strip (audio mirror + text lanes),
             // clipped to the viewport so scrolled content never paints over video.
             clipRect(left = 0f, top = scrollTopPx, right = size.width, bottom = size.height) {
-                state.project.mainVideoTrack?.let { vt ->
-                    for (clip in vt.sortedClips) {
-                        drawAudioLane(this, usToX(clip.timelineStartUs), clip.timelineDurationUs * pxPerUs, audioTopScreen, audioPx)
-                    }
-                }
                 // Drop-target highlight under the lifted overlay clip.
                 if (dragging != null && state.project.trackOf(dragging)?.kind?.isOverlayLane == true) {
                     val draggedIsText = state.project.findClip(dragging)?.isText == true
@@ -639,16 +737,24 @@ private fun drawRuler(scope: DrawScope, centerX: Float, playheadUs: Long, pxPerU
 private fun drawClipBlock(
     scope: DrawScope, clip: EditClip, leftX: Float, widthPx: Float,
     top: Float, heightPx: Float, selected: Boolean, thumbnails: ThumbnailProvider,
+    engineOwnsThumbs: Boolean = false,
 ) = with(scope) {
     if (leftX + widthPx < 0f || leftX > size.width) return@with
-    val tint = placeholderTint(clip.id)
-    drawRoundRectCompat(tint, leftX, top, widthPx, heightPx, 8f)
-    // Placeholder filmstrip: faint vertical frame separators (real thumbs later).
-    val frameW = 40f
-    var fx = leftX
-    while (fx < leftX + widthPx) {
-        drawLine(Color(0x22FFFFFF), Offset(fx, top), Offset(fx, top + heightPx), strokeWidth = 1f)
-        fx += frameW
+    // When the engine renders the filmstrip for this band (main video track), it
+    // owns every pixel over the clip and clears everything else transparent — so
+    // we must NOT paint a placeholder tint/separators here: at the clip edges and
+    // in not-yet-filled cells it would leak out past the engine's thumbnails as a
+    // mismatched band. Only the selection border stays host-drawn.
+    if (!engineOwnsThumbs) {
+        val tint = placeholderTint(clip.id)
+        drawRoundRectCompat(tint, leftX, top, widthPx, heightPx, 8f)
+        // Placeholder filmstrip: faint vertical frame separators.
+        val frameW = 40f
+        var fx = leftX
+        while (fx < leftX + widthPx) {
+            drawLine(Color(0x22FFFFFF), Offset(fx, top), Offset(fx, top + heightPx), strokeWidth = 1f)
+            fx += frameW
+        }
     }
     if (clip.speed != 1f) {
         drawRoundRectCompat(Color(0xCC000000), leftX + 6f, top + heightPx - 22f, 52f, 16f, 4f)
@@ -663,18 +769,6 @@ private fun drawTextClipBlock(
     if (leftX + widthPx < 0f || leftX > size.width) return@with
     drawRoundRectCompat(StudioColors.TrackText, leftX, top, widthPx, heightPx, 6f)
     if (selected) drawSelection(scope, leftX, top, widthPx, heightPx)
-}
-
-private fun drawAudioLane(scope: DrawScope, leftX: Float, widthPx: Float, top: Float, heightPx: Float) = with(scope) {
-    if (leftX + widthPx < 0f || leftX > size.width) return@with
-    drawRoundRectCompat(StudioColors.TrackAudio, leftX, top, widthPx, heightPx, 4f)
-    // Placeholder waveform: a centred dotted line (real waveform later).
-    val midY = top + heightPx / 2f
-    var wx = leftX + 4f
-    while (wx < leftX + widthPx - 4f) {
-        drawLine(Color(0x55FFFFFF), Offset(wx, midY - 3f), Offset(wx, midY + 3f), strokeWidth = 1.5f)
-        wx += 6f
-    }
 }
 
 private fun drawKeyframeDiamond(scope: DrawScope, cx: Float, cy: Float, filled: Boolean) = with(scope) {
@@ -727,4 +821,53 @@ private fun formatUs(us: Long): String {
     val m = totalSec / 60
     val s = totalSec % 60
     return "%d:%02d".format(m, s)
+}
+
+/**
+ * The engine's Filmstrip Surface (ADR-0044) — a [android.view.SurfaceView] handed
+ * to the native FilmstripRenderer, which owns a second GL output window in the
+ * shared-EGL group and tiles Filmstrip Cache thumbnails into it.
+ *
+ * setZOrderOnTop(true): the surface composites ABOVE the Compose window (the
+ * timeline Canvas), so engine-drawn pixels are visible over the clip band. Touch
+ * is unaffected — this view is non-clickable/non-focusable and the gesture Canvas
+ * sits after it in the Box, so Compose hit-testing still routes all pointer input
+ * to the Canvas. The surface lifecycle mirrors the preview SurfaceView: attach on
+ * created/changed, detach (null) on destroyed; the renderer swaps its EGL window
+ * on its own render thread.
+ */
+@Composable
+private fun FilmstripSurface(
+    onIntent: (EditorIntent) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val cb = rememberUpdatedState(onIntent)
+    AndroidView(
+        modifier = modifier,
+        factory = { ctx ->
+            android.view.SurfaceView(ctx).apply {
+                setZOrderOnTop(true)
+                // TRANSLUCENT so the engine can blend thumbnails over the Compose
+                // timeline: outside a clip (before start / after end) and in unfilled
+                // gaps the surface stays transparent instead of showing an opaque
+                // full-width band that overhangs the actual clip on both sides.
+                holder.setFormat(android.graphics.PixelFormat.TRANSLUCENT)
+                isClickable = false
+                isFocusable = false
+                holder.addCallback(object : android.view.SurfaceHolder.Callback {
+                    override fun surfaceCreated(h: android.view.SurfaceHolder) {
+                        cb.value(EditorIntent.SetFilmstripSurface(h.surface))
+                    }
+                    override fun surfaceChanged(
+                        h: android.view.SurfaceHolder, format: Int, width: Int, height: Int,
+                    ) {
+                        cb.value(EditorIntent.SetFilmstripSurface(h.surface))
+                    }
+                    override fun surfaceDestroyed(h: android.view.SurfaceHolder) {
+                        cb.value(EditorIntent.SetFilmstripSurface(null))
+                    }
+                })
+            }
+        },
+    )
 }

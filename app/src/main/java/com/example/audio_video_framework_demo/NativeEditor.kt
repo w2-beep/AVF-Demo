@@ -467,6 +467,40 @@ class NativeEditor {
     }
 
     /**
+     * Report the timeline's currently VISIBLE range + zoom (ADR-0044) so the
+     * engine fills each track's Filmstrip Cache at the matching Thumbnail Ladder
+     * rung. Fill-only; presenting thumbnails is a separate surface call. An empty
+     * range (hi <= lo) or pxPerSec <= 0 disables Filmstrip fill. High-frequency —
+     * the caller should debounce pan/zoom.
+     */
+    fun setFilmstripView(visibleLoMs: Long, visibleHiMs: Long, pxPerSec: Double): Boolean {
+        if (handle == 0L) return false
+        return nativeSetFilmstripView(handle, visibleLoMs, visibleHiMs, pxPerSec)
+    }
+
+    /**
+     * Push the Filmstrip render center (playhead timeline-time, microseconds)
+     * directly — un-debounced, bypassing the seek worker — so the strip pixel-locks
+     * to the ruler with zero latency during a scrub (ADR-0044).
+     */
+    fun setFilmstripCenter(centerUs: Long): Boolean {
+        if (handle == 0L) return false
+        return nativeSetFilmstripCenter(handle, centerUs)
+    }
+
+    /**
+     * Attach / swap / detach the Filmstrip Surface (ADR-0044) — a SECOND output
+     * window beside the preview SurfaceView, where the engine renders tiled
+     * timeline thumbnails. Pass null to detach (Compose surface destroyed); a new
+     * Surface attaches or swaps in place on the render thread. Safe before or
+     * after [prepare]; a pre-prepare surface is adopted when the timeline builds.
+     */
+    fun setFilmstripSurface(surface: Surface?): Boolean {
+        if (handle == 0L) return false
+        return nativeSetFilmstripSurface(handle, surface)
+    }
+
+    /**
      * Start a modal, video-only export (ADR-0009). Requires at least one clip
      * added (via [addClip]); a live preview timeline is torn down internally,
      * so the preview is gone once export starts — re-[prepare] to preview
@@ -563,6 +597,7 @@ class NativeEditor {
     private external fun nativeSetListener(handle: Long, listener: Listener?)
     private external fun nativeSetPreviewSurface(handle: Long, surface: Surface?): Boolean
     private external fun nativeRebindPreviewSurface(handle: Long, surface: Surface?): Boolean
+    private external fun nativeSetFilmstripSurface(handle: Long, surface: Surface?): Boolean
     private external fun nativeAddClip(
         handle: Long, sourceUri: String, effects: Array<EffectInstance>,
     ): Boolean
@@ -631,6 +666,10 @@ class NativeEditor {
     private external fun nativeDurationMs(handle: Long): Long
     private external fun nativePositionMs(handle: Long): Long
     private external fun nativeScrubProxyCount(handle: Long): Long
+    private external fun nativeSetFilmstripView(
+        handle: Long, visibleLoMs: Long, visibleHiMs: Long, pxPerSec: Double,
+    ): Boolean
+    private external fun nativeSetFilmstripCenter(handle: Long, centerUs: Long): Boolean
     private external fun nativeStartExport(
         handle: Long, outputUrl: String, codec: String,
         width: Int, height: Int, fps: Int, videoBitrateBps: Int,

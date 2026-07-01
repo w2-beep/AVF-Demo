@@ -152,6 +152,27 @@ sealed interface EditorIntent {
     data class SelectTool(val toolId: String?) : EditorIntent
     data class SetZoom(val pxPerSecond: Float) : EditorIntent
 
+    // Report the timeline's currently VISIBLE range + zoom so the engine fills
+    // each track's Filmstrip Cache at the matching Thumbnail Ladder rung
+    // (ADR-0044 / avf ADR-0044). Fill-only; the Timeline debounces pan/zoom
+    // before emitting this.
+    data class SetFilmstripView(
+        val visibleLoUs: Long,
+        val visibleHiUs: Long,
+        val pxPerSecond: Float,
+    ) : EditorIntent
+
+    // Push the Filmstrip RENDER center (playhead timeline-time, microseconds)
+    // directly — un-debounced, bypassing the seek worker — so the strip pixel-locks
+    // to the ruler during a scrub with zero latency (ADR-0044). Distinct from
+    // SetFilmstripView, which is debounced and only steers FILL coverage.
+    data class SetFilmstripCenter(val centerUs: Long) : EditorIntent
+
+    // Attach / detach the Filmstrip Surface (ADR-0044) — the second engine output
+    // window (over the timeline's video band) where thumbnails are drawn. null on
+    // Compose surface destroyed.
+    data class SetFilmstripSurface(val surface: android.view.Surface?) : EditorIntent
+
     // --- export / misc ---
     object Export : EditorIntent
     object ConsumeMessage : EditorIntent

@@ -160,6 +160,14 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
             is EditorIntent.Select -> onSelect(intent.clipId)
             is EditorIntent.SelectTool -> _state.update { it.copy(activeTool = intent.toolId) }
             is EditorIntent.SetZoom -> _state.update { it.copy(pxPerSecond = intent.pxPerSecond.coerceIn(MIN_PPS, MAX_PPS)) }
+            is EditorIntent.SetFilmstripView ->
+                engine.setFilmstripView(
+                    intent.visibleLoUs / 1000L,
+                    intent.visibleHiUs / 1000L,
+                    intent.pxPerSecond.toDouble(),
+                )
+            is EditorIntent.SetFilmstripCenter -> engine.setFilmstripCenter(intent.centerUs)
+            is EditorIntent.SetFilmstripSurface -> engine.setFilmstripSurface(intent.surface)
 
             EditorIntent.Export -> onExport()
             EditorIntent.ConsumeMessage -> _state.update { it.copy(message = null) }

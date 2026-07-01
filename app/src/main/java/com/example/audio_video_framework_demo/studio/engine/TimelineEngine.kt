@@ -28,6 +28,12 @@ class TimelineEngine {
 
     private var editor: NativeEditor? = null
     private var surface: Surface? = null
+    // The Filmstrip Surface (ADR-0044), stashed like [surface]: the filmstrip
+    // SurfaceView's surfaceCreated can fire BEFORE any editor exists (it races the
+    // preview SurfaceView, which is what triggers the first rebuild). We remember
+    // the last handle here and (re)apply it after every [rebuild] prepare, since a
+    // rebuild mints a fresh editor/Compositor/FilmstripRenderer. null = detached.
+    private var filmSurface: Surface? = null
     // The exact Surface the live [editor] was bound to (in [rebuild] via
     // setPreviewSurface). A warm [reconcile] keeps the editor's EGL/surface, so
     // if the preview SurfaceView was destroyed + recreated (e.g. the media
@@ -139,6 +145,10 @@ class TimelineEngine {
         editor = e
         editorSurface = s
         surfaceDirty = false
+        // (Re)bind the Filmstrip Surface onto the fresh editor (ADR-0044). Its
+        // SurfaceView may have been created before this editor existed, so the
+        // stashed handle is applied here rather than lost.
+        filmSurface?.let { e.setFilmstripSurface(it) }
         if (playheadUs > 0) e.seek(playheadUs / 1000L, interactive = false)
         return true
     }
@@ -333,6 +343,39 @@ class TimelineEngine {
     @Synchronized fun seekMs(ms: Long, interactive: Boolean): Boolean =
         editor?.seek(ms.coerceAtLeast(0L), interactive) ?: false
     @Synchronized fun step(frames: Int): Boolean = editor?.step(frames) ?: false
+
+    /**
+     * Report the timeline's currently VISIBLE range + zoom (ADR-0044) so the
+     * engine fills each track's Filmstrip Cache at the matching Thumbnail Ladder
+     * rung. Fill-only; the host debounces pan/zoom before calling this.
+     */
+    @Synchronized
+    fun setFilmstripView(visibleLoMs: Long, visibleHiMs: Long, pxPerSec: Double): Boolean =
+        editor?.setFilmstripView(
+            visibleLoMs.coerceAtLeast(0L), visibleHiMs.coerceAtLeast(0L), pxPerSec,
+        ) ?: false
+
+    /**
+     * Push the Filmstrip render center (playhead timeline-time, microseconds)
+     * directly (ADR-0044) — un-debounced so the strip pixel-locks to the ruler
+     * during a scrub without the seek-worker latency.
+     */
+    @Synchronized
+    fun setFilmstripCenter(centerUs: Long): Boolean =
+        editor?.setFilmstripCenter(centerUs.coerceAtLeast(0L)) ?: false
+
+    /**
+     * Attach / swap / detach the Filmstrip Surface (ADR-0044) — the engine's
+     * second output window where timeline thumbnails are drawn. Pass null to
+     * detach (Compose surface destroyed).
+     */
+    @Synchronized
+    fun setFilmstripSurface(surface: Surface?): Boolean {
+        // Stash so a pre-editor surfaceCreated (races the preview SurfaceView) is
+        // (re)applied at the next rebuild; also forward live if an editor exists.
+        filmSurface = surface
+        return editor?.setFilmstripSurface(surface) ?: false
+    }
 
     fun positionMs(): Long = editor?.positionMs() ?: -1L
     fun durationMs(): Long = editor?.durationMs() ?: -1L

@@ -52,7 +52,8 @@ struct Holder {
     jmethodID       on_reverse_done     = nullptr;
 
     std::mutex      win_mu;
-    ANativeWindow*  preview_window  = nullptr;
+    ANativeWindow*  preview_window   = nullptr;
+    ANativeWindow*  filmstrip_window = nullptr;  // ADR-0044 Filmstrip Surface
 
     // Keyframes staged for the NEXT addClip*, by channel (ADR-0033). The Kotlin
     // side calls stageKeyframe() zero or more times, then addClip consumes and
@@ -77,6 +78,7 @@ struct Holder {
         // the borrowed ANativeWindow before we drop our reference.
         editor.reset();
         if (preview_window) ANativeWindow_release(preview_window);
+        if (filmstrip_window) ANativeWindow_release(filmstrip_window);
     }
 };
 
@@ -583,6 +585,39 @@ JNI_FN(jboolean, nativeRebindPreviewSurface)(JNIEnv* env, jobject, jlong handle,
         std::lock_guard<std::mutex> lk(h->win_mu);
         old_win = h->preview_window;
         h->preview_window = new_win;
+    }
+    if (old_win) ANativeWindow_release(old_win);
+    return JNI_TRUE;
+}
+
+// Attach the Filmstrip Surface — a SECOND host output window (ADR-0044) beside
+// the preview SurfaceView, where the engine's FilmstripRenderer presents tiled
+// thumbnails. Mirrors nativeRebindPreviewSurface's window-lifetime handling: we
+// own the ANativeWindow ref from fromSurface, hand it to the editor, then swap
+// our stashed ref (releasing the old) on success. A null surface detaches
+// (Compose surface destroyed). set + rebind share one path — the renderer swaps
+// its EGL window on its render thread either way.
+JNI_FN(jboolean, nativeSetFilmstripSurface)(JNIEnv* env, jobject, jlong handle,
+                                            jobject surface) {
+    auto* h = holder_of(handle);
+    if (!h) return JNI_FALSE;
+
+    ANativeWindow* new_win = surface
+        ? ANativeWindow_fromSurface(env, surface)
+        : nullptr;
+
+    auto r = h->editor->rebind_filmstrip_surface(new_win);
+    if (!r) {
+        LOGW("rebind_filmstrip_surface failed: %s", r.error().message().c_str());
+        if (new_win) ANativeWindow_release(new_win);
+        return JNI_FALSE;
+    }
+
+    ANativeWindow* old_win = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(h->win_mu);
+        old_win = h->filmstrip_window;
+        h->filmstrip_window = new_win;
     }
     if (old_win) ANativeWindow_release(old_win);
     return JNI_TRUE;
@@ -1241,6 +1276,39 @@ JNI_FN(jlong, nativeScrubProxyCount)(JNIEnv*, jobject, jlong handle) {
     auto* h = holder_of(handle);
     if (!h) return 0;
     return static_cast<jlong>(h->editor->scrub_proxy_count());
+}
+
+// --- Timeline Filmstrip view (ADR-0044) ------------------------------------
+//
+// Report the currently VISIBLE timeline range + zoom so the engine fills each
+// track's Filmstrip Cache at the matching Thumbnail Ladder rung. Fill-only —
+// presenting thumbnails into a Filmstrip Surface is a separate call. The host
+// debounces pan/zoom before calling this.
+JNI_FN(jboolean, nativeSetFilmstripView)(JNIEnv*, jobject, jlong handle,
+                                         jlong visibleLoMs, jlong visibleHiMs,
+                                         jdouble pxPerSec) {
+    auto* h = holder_of(handle);
+    if (!h) return JNI_FALSE;
+    auto r = h->editor->set_filmstrip_view(
+        avf::ClockTime::from_milliseconds(visibleLoMs),
+        avf::ClockTime::from_milliseconds(visibleHiMs),
+        static_cast<double>(pxPerSec));
+    if (!r) {
+        LOGW("set_filmstrip_view failed: %s", r.error().message().c_str());
+        return JNI_FALSE;
+    }
+    return JNI_TRUE;
+}
+
+// ADR-0044: un-debounced Filmstrip render-center push (microseconds) so the strip
+// pixel-locks to the host ruler with zero seek-worker latency.
+JNI_FN(jboolean, nativeSetFilmstripCenter)(JNIEnv*, jobject, jlong handle,
+                                           jlong centerUs) {
+    auto* h = holder_of(handle);
+    if (!h) return JNI_FALSE;
+    auto r = h->editor->set_filmstrip_center(
+        avf::ClockTime::from_microseconds(centerUs));
+    return r ? JNI_TRUE : JNI_FALSE;
 }
 
 // --- export (ADR-0009 lockstep mp4) ----------------------------------------

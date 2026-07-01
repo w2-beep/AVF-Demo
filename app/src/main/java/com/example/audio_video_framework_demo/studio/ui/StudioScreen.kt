@@ -361,7 +361,15 @@ private fun BottomToolbar(state: StudioUiState, onIntent: (EditorIntent) -> Unit
             .padding(vertical = 8.dp),
         horizontalArrangement = Arrangement.SpaceEvenly,
     ) {
-        for (tool in StudioTools.all) {
+        // 剪映: the bar follows the selection — a selected clip shows its own ops,
+        // an empty selection shows the root add/project menu.
+        val sel = state.selectedClip
+        val tools = when {
+            sel == null -> StudioTools.root
+            sel.isText -> StudioTools.textClipTools
+            else -> StudioTools.videoClipTools
+        }
+        for (tool in tools) {
             val active = state.activeTool == tool.id
             Column(
                 horizontalAlignment = Alignment.CenterHorizontally,

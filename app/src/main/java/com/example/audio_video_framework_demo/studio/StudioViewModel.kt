@@ -398,12 +398,16 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
      *  already open. */
     private fun onTextSessionStart() {
         if (textSessionClipId != null) return
-        // 剪映: the 文字 tool ALWAYS spawns a fresh text clip. A just-finished text
-        // clip stays selected (so it can be dragged/styled), so clear the selection
-        // first — otherwise startTextSession's edit-vs-create check would re-open
-        // the previous clip instead of adding a new one. Real-time typing then
-        // builds the clip as you type; no explicit「新建文本」action is needed.
-        _state.update { it.copy(selectedClipId = null) }
+        // 剪映 contextual 文字 tool:
+        //  - A Text Clip is SELECTED → re-open it for editing (样式/花字/动画 act on
+        //    the existing clip). Keep the selection so startTextSession targets it.
+        //  - Otherwise (nothing, or a non-text clip, selected) → spawn a fresh text
+        //    clip; clear any stale selection so the edit-vs-create check adds a new
+        //    one. Real-time typing then builds it; no explicit「新建文本」is needed.
+        val editingExisting = _state.value.selectedClip?.isText == true
+        if (!editingExisting) {
+            _state.update { it.copy(selectedClipId = null) }
+        }
         startTextSession("")
     }
 
@@ -507,13 +511,50 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
             val startUs = clip.timelineStartUs
             val glyphs = clip.text?.let { it.codePointCount(0, it.length) } ?: 0
             val windowUs = textAnimPreviewWindowUs(textAnim, glyphs)
-            engine.seekMs(startUs / 1000L, interactive = false)
+
+            // The entrance lives in the clip's first frames (clip-relative t≈0). A
+            // naive seek(startUs)+play() skips it entirely — the glyphs are already
+            // settled by the first on-screen frame — for two reasons:
+            //   1. A paused seek lands ASYNC on the timeline worker; play() resumes
+            //      from the still-stale tl_last_applied (and, when audio isn't
+            //      re-anchored, the audio master clock keeps its old position), so
+            //      playback starts far past the clip. We must WAIT for the seek to
+            //      actually land before calling play().
+            //   2. Even from the right spot the decoder + clock need ~200ms to reach
+            //      steady state, so the first PRESENTED frame is already past t=0.
+            // Both are exactly what the manual "seek a bit BEFORE the text, then
+            // play" avoids, so mirror it: start a short lead-in ahead of the clip
+            // (pipeline is warm by the time the playhead crosses t=0) and only play
+            // once the seek has settled.
+            val leadInUs = 100_000L
+            val playFromUs = (startUs - leadInUs).coerceAtLeast(0L)
+            val actualLeadUs = startUs - playFromUs
+            engine.seekMs(playFromUs / 1000L, interactive = false)
             guardPoll()
-            _state.update { it.copy(playheadUs = startUs, isPlaying = true) }
+            _state.update { it.copy(playheadUs = playFromUs) }
+            awaitSeekSettled(playFromUs)
+            _state.update { it.copy(isPlaying = true) }
             engine.play()
-            delay(windowUs / 1000L)
+            delay((actualLeadUs + windowUs) / 1000L)
             engine.pause()
             _state.update { it.copy(isPlaying = false, playheadUs = startUs + windowUs) }
+        }
+    }
+
+    /** Suspend until a just-issued paused seek to [targetUs] has actually landed on
+     *  the native timeline worker — i.e. positionMs() (tl_last_applied) converges to
+     *  the target — or a short budget elapses. A paused seek is applied
+     *  asynchronously; play() before it lands resumes from the stale prior position,
+     *  which is what made the 文字→动画 entrance preview skip the animation. The
+     *  deadline keeps the one-shot preview from hanging if the landing frame settles
+     *  a little off the exact target (sparse keyframes). */
+    private suspend fun awaitSeekSettled(targetUs: Long) {
+        val tolUs = 120_000L
+        val deadline = SystemClock.uptimeMillis() + 700L
+        while (SystemClock.uptimeMillis() < deadline) {
+            val posMs = engine.positionMs()
+            if (posMs >= 0 && kotlin.math.abs(posMs * 1000L - targetUs) <= tolUs) return
+            delay(16L)
         }
     }
 
@@ -546,10 +587,11 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
     private fun onSetTextStyleLive(style: com.example.audio_video_framework_demo.TextStyle) {
         val id = styleTargetId() ?: return
         if (styleSessionBase == null) styleSessionBase = _state.value.project
-        // projectWithRestyle applies the style AND, for size-affecting fields only
-        // (描边/阴影/背景/发光 粗细), re-measures + rescales the dst so the 字号 holds as
-        // the picture box grows; colour/角度/对齐/间距 skip the measure (cheap).
-        setProject(projectWithRestyle(id, style))
+        // Re-measure live off the DECORATION-FREE base box (measureTextDims strips
+        // 描边/阴影/发光/背景). This is safe AND correct both ways: 装饰 sliders leave
+        // base unchanged so the box stays put (no inverse scaling), while 间距/对齐/
+        // 换行 change base so the box tracks the finger during the drag.
+        setProject(projectWithRestyleMeasured(id, style))
         // 实时调样式 热路径 (rule: native hot path > warm reconcile). Push the new
         // style AND the (possibly rescaled) dst straight onto the live Text Clip in
         // native and re-composite — no timeline diff at all. Both the texture
@@ -574,8 +616,27 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
         undoStack.addLast(base)
         if (undoStack.size > MAX_HISTORY) undoStack.removeFirst()
         redoStack.clear()
-        setProject(projectWithRestyle(id, style))
+        // Re-measure the DECORATION-FREE base box for the committed style so the
+        // canvas selection box picks up size-affecting fields (间距/对齐/换行). It is
+        // invariant under 描边/阴影/发光/背景 (measureTextDims strips them, per
+        // ADR-0038), so those commits leave the box put — matching the render.
+        setProject(projectWithRestyleMeasured(id, style))
         scheduleRebuild()
+    }
+
+    /** [projectWithRestyle] + a re-measure of the Text Clip's DECORATION-FREE base
+     *  box (see [measureTextDims]), stored on sourceWidth/Height so the canvas
+     *  selection box picks up size-affecting fields (间距/对齐/换行) while staying put
+     *  under 描边/阴影/发光/背景. Falls back to the un-measured project if the engine
+     *  can't measure yet. */
+    private fun projectWithRestyleMeasured(
+        id: String,
+        style: com.example.audio_video_framework_demo.TextStyle,
+    ): EditProject {
+        val p = projectWithRestyle(id, style)
+        val c = p.findClip(id) ?: return p
+        val dims = measureTextDims(c) ?: return p
+        return p.mapClip(id) { it.copy(sourceWidth = dims.first, sourceHeight = dims.second) }
     }
 
     /** Apply [style] to clip [id]. The on-screen 字号 is held constant by the engine,
@@ -599,12 +660,23 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
     private fun measureTextDims(clip: EditClip): Pair<Int, Int>? {
         if (!clip.isText) return null
         val p = _state.value.project
+        // Measure the DECORATION-FREE base box (the tight glyph box the engine fits
+        // into dst, ADR-0038). Outline/shadow/glow/background only spill OUTSIDE it
+        // and must NOT feed the box size — else the selection box scales inversely on
+        // 描边 and ends up smaller than the text on 背景. Keep size-affecting fields
+        // (间距/对齐/换行/fill/gradient) so spacing/wrap still size the box.
+        val baseStyle = (clip.textStyle ?: com.example.audio_video_framework_demo.TextStyle()).copy(
+            outlineWidth = 0f,
+            shadowEnabled = false,
+            backgroundEnabled = false,
+            glowEnabled = false,
+        )
         return engine.measureText(
             content = clip.text!!,
             sizeFrac = clip.textSizeFrac,
             canvasWidth = p.projectWidth,
             canvasHeight = p.projectHeight,
-            style = clip.textStyle,
+            style = baseStyle,
         )
     }
 

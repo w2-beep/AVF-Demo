@@ -41,4 +41,23 @@ object StudioTools {
         StudioTool(TRANSITION, "转场", Icons.Filled.Animation, placeholder = true),
         StudioTool(RATIO, "比例", Icons.Filled.AspectRatio, placeholder = true),
     )
+
+    private fun tool(id: String): StudioTool = all.first { it.id == id }
+
+    // 剪映-style contextual bottom bar: the toolbar swaps to the selected clip's
+    // operations, and falls back to the root add/project menu when nothing is
+    // selected. Panels are unchanged — each tool already acts on the selection.
+
+    /** Nothing selected: the root menu (add flows + project-level tools). */
+    val root: List<StudioTool> = all
+
+    /** A video / image / freeze clip is selected: per-clip editing ops. */
+    val videoClipTools: List<StudioTool> = listOf(
+        tool(EDIT), tool(SPEED), tool(EFFECT),
+    )
+
+    /** A Text Clip is selected: 文字 (输入/样式/花字/动画) + 剪辑 (分割/删除/复制). */
+    val textClipTools: List<StudioTool> = listOf(
+        tool(TEXT), tool(EDIT),
+    )
 }

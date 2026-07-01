@@ -2,6 +2,7 @@ package com.example.audio_video_framework_demo.studio
 
 import android.app.Application
 import android.os.SystemClock
+import android.view.Choreographer
 import android.view.Surface
 import androidx.lifecycle.AndroidViewModel
 import com.example.audio_video_framework_demo.shared.AvfLog
@@ -60,6 +61,28 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
     @Volatile private var pollGuardUntilMs = 0L
     private fun guardPoll() { pollGuardUntilMs = SystemClock.uptimeMillis() + 350L }
 
+    // --- Smooth playback clock (剪映-style) ---------------------------------
+    // The on-screen playhead (and, through it, the ruler + filmstrip) is advanced
+    // every vsync by EXTRAPOLATING wall-clock elapsed time from the last native
+    // position sample, instead of stepping to engine.positionMs() on a 200ms poll.
+    // Stepping made the timeline lurch 5×/sec ("一顿一顿"); free-running the clock
+    // at display refresh and only re-syncing to the native clock periodically (or
+    // on large drift) keeps the scroll perfectly smooth. rate is 1.0 (the timeline
+    // playhead advances in real time regardless of per-clip 变速).
+    private var playBaseUs = -1L        // last native-synced timeline position
+    private var playBaseNanos = 0L      // frame-clock time (ns) that base was set
+    private var lastResyncMs = 0L       // last native re-sync (uptime ms)
+    private var frameScheduled = false
+    private val frameCallback = Choreographer.FrameCallback { frameTimeNanos ->
+        frameScheduled = false
+        if (tickPlayhead(frameTimeNanos)) scheduleFrame()
+    }
+    private fun scheduleFrame() {
+        if (frameScheduled) return
+        frameScheduled = true
+        Choreographer.getInstance().postFrameCallback(frameCallback)
+    }
+
     init {
         engine.setWorkDir(app.cacheDir.absolutePath)
         engine.setFont(loadFontOrNull(app))
@@ -96,7 +119,6 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
                 viewModelScope.launch { rebuildNow() }
             }
         }
-        startPolling()
     }
 
     fun onSurfaceAvailable(surface: Surface) {
@@ -912,11 +934,13 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
                 engine.seekMs(0L, interactive = false)
                 engine.play()
                 _state.update { it.copy(isPlaying = true) }
+                scheduleFrame()
             }
             return
         }
         engine.play()
         _state.update { it.copy(isPlaying = true) }
+        scheduleFrame()
     }
 
     private fun onSeek(toUs: Long, interactive: Boolean) {
@@ -1021,33 +1045,54 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    private fun startPolling() {
-        viewModelScope.launch {
-            while (true) {
-                delay(POLL_MS)
-                if (!_state.value.isPlaying || !engine.isPrepared) continue
-                if (SystemClock.uptimeMillis() < pollGuardUntilMs) continue
-                val pos = engine.positionMs()
-                if (pos < 0) continue
-                val us = pos * 1000L
-                val st = _state.value
-                if (us >= st.durationUs && st.durationUs > 0) {
-                    AvfLog.info(TAG, "poll reached end us=$us dur=${st.durationUs} -> pause")
-                    // Pause native too (see onEos): keep tl_playing in sync so a
-                    // later scrub-back doesn't silently resume playback/audio.
-                    engine.pause()
-                    _state.update { it.copy(playheadUs = it.durationUs, isPlaying = false) }
-                } else {
-                    _state.update { it.copy(playheadUs = us) }
+    // Advance the playhead one vsync via wall-clock extrapolation from the last
+    // native sample; re-sync to engine.positionMs() only every POLL_MS or when the
+    // extrapolation drifts past RESYNC_US (seek / stall / EOS). Returns false to
+    // stop the frame loop (playback ended / paused). Runs on the main thread
+    // (Choreographer), same thread the old poll used, so the engine calls and
+    // _state writes are unchanged in threading.
+    private fun tickPlayhead(frameNanos: Long): Boolean {
+        if (!_state.value.isPlaying || !engine.isPrepared) { playBaseUs = -1L; return false }
+        // Just seeked: skip a few frames (stale native reads), keep ticking.
+        if (SystemClock.uptimeMillis() < pollGuardUntilMs) { playBaseUs = -1L; return true }
+
+        var us = if (playBaseUs >= 0L) playBaseUs + (frameNanos - playBaseNanos) / 1000L else -1L
+        val nowMs = SystemClock.uptimeMillis()
+        if (playBaseUs < 0L || nowMs - lastResyncMs >= POLL_MS) {
+            val pos = engine.positionMs()
+            if (pos >= 0) {
+                val nativeUs = pos * 1000L
+                // Re-base on (re)start or when free-running has drifted; otherwise
+                // trust the smooth extrapolation so playback stays vsync-fluid.
+                if (playBaseUs < 0L || kotlin.math.abs(nativeUs - us) > RESYNC_US) {
+                    playBaseUs = nativeUs; playBaseNanos = frameNanos; us = nativeUs
                 }
+                lastResyncMs = nowMs
             }
+            if (playBaseUs < 0L) return true  // native not ready yet; retry next frame
         }
+
+        val st = _state.value
+        if (st.durationUs > 0 && us >= st.durationUs) {
+            AvfLog.info(TAG, "clock reached end us=$us dur=${st.durationUs} -> pause")
+            // Pause native too (see onEos): keep tl_playing in sync so a later
+            // scrub-back doesn't silently resume playback/audio.
+            engine.pause()
+            _state.update { it.copy(playheadUs = it.durationUs, isPlaying = false) }
+            playBaseUs = -1L
+            return false
+        }
+        // Monotonic within a play run: a late re-base to a native pos slightly
+        // behind the extrapolation holds (never jumps backward) until it catches up.
+        if (us > st.playheadUs) _state.update { it.copy(playheadUs = us) }
+        return true
     }
 
     private fun selected(): EditClip? = _state.value.selectedClip
     private fun nextClipId(): String = "clip-${clipSeq++}"
 
     override fun onCleared() {
+        Choreographer.getInstance().removeFrameCallback(frameCallback)
         engine.release()
         super.onCleared()
     }
@@ -1062,7 +1107,8 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
 
     companion object {
         private const val REBUILD_DEBOUNCE_MS = 120L
-        private const val POLL_MS = 200L
+        private const val POLL_MS = 200L        // native re-sync cadence (not the UI tick)
+        private const val RESYNC_US = 50_000L   // snap to native only past this drift
         private const val MAX_HISTORY = 50
         private const val TAG = "StudioVM"
         private const val DEFAULT_TEXT_US = 3_000_000L

@@ -4,6 +4,7 @@ import android.graphics.Paint
 import androidx.compose.animation.core.AnimationState
 import androidx.compose.animation.core.animateDecay
 import androidx.compose.animation.rememberSplineBasedDecay
+import androidx.compose.foundation.AndroidEmbeddedExternalSurface
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.awaitEachGesture
@@ -14,10 +15,12 @@ import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.requiredWidth
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
@@ -28,13 +31,16 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.clipRect
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
@@ -43,7 +49,6 @@ import androidx.compose.ui.input.pointer.positionChanged
 import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
-import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
@@ -81,6 +86,12 @@ private const val MAX_TEXT_LANES = com.example.audio_video_framework_demo.studio
 // 画中画 (ADR-0006) lane cap, independent of text lanes; media drops can mint up
 // to this many Overlay lanes.
 private const val MAX_OVERLAY_LANES = com.example.audio_video_framework_demo.studio.model.EditProject.MAX_OVERLAY_LANES
+// Filmstrip Surface width as a multiple of the viewport. The engine pre-renders
+// this much band CENTRED on the anchor; the host scrolls it (into both margins)
+// with a Compose translation keyed on the live playhead — so seek/playback move
+// the strip in the SAME frame + source as the ruler (no jitter), and re-tiling is
+// only needed when the playhead nears the pre-rendered edge (ADR-0044 / ADR-0007).
+private const val FILM_SPAN = 3f
 
 /**
  * 剪映-model Timeline: a fixed center playhead with content that scrolls under it
@@ -183,46 +194,104 @@ fun Timeline(
         val textRowPx = with(density) { TextRowH.toPx() }
         val textTopScreen = textTop - scrollY
 
-        // Report the VISIBLE timeline range + zoom to the engine so it fills each
-        // track's Filmstrip Cache at the matching Thumbnail Ladder rung (ADR-0044).
-        // Fixed-center model: the window is playhead ± the on-screen half-widths.
-        // Debounced (120ms): keying on playhead/pps/width relaunches on every
-        // scrub/zoom tick and the delay coalesces the burst into one report.
+        // --- Filmstrip anchor + host-driven scroll (ADR-0044 / host ADR-0007) -----
+        // The strip's on-screen scroll is a HOST Compose translation keyed on the
+        // LIVE playhead — NOT the engine chasing the playhead per tick. That is what
+        // kills the jitter: the thumbnails and the ruler now derive their X from the
+        // SAME playheadUs in the SAME Compose frame (exactly like the placeholder
+        // strip did before), so they cannot drift relative to each other.
+        //
+        // The engine renders the strip ONCE per low-frequency ANCHOR, spanning a band
+        // FILM_SPAN× wider than the viewport (see the widened Surface below). The host
+        // slides that pre-rendered band with graphicsLayer.translationX; the engine is
+        // re-anchored only when the playhead nears the edge of the rendered span (or
+        // the zoom changes). anchor = (anchorUs, anchorPps): the pps it was tiled at,
+        // so a zoom forces a re-tile (the tiling is scale-specific).
+        var filmAnchor by remember { mutableStateOf<Pair<Long, Float>?>(null) }
+        // Re-anchor before the playhead can scroll the pre-rendered band off-screen.
+        // Band half-width is (FILM_SPAN/2)×widthPx; keep a safety margin so the
+        // viewport never reaches the un-rendered edge. Small back-and-forth seeks
+        // (the reported jitter case) stay well inside this, so they never re-anchor
+        // and scroll perfectly smoothly.
+        val reanchorPx = widthPx * ((FILM_SPAN - 1f) / 2f - 0.2f)
         if (widthPx > 0f && pxPerUs > 0f) {
             LaunchedEffect(playheadUs, pps, widthPx) {
+                val cur = filmAnchor
+                val need = cur == null || cur.second != pps ||
+                    kotlin.math.abs((playheadUs - cur.first) * pxPerUs) > reanchorPx
+                if (need) {
+                    filmAnchor = playheadUs to pps
+                    onIntent(EditorIntent.SetFilmstripCenter(playheadUs))
+                }
+            }
+
+            // Fill coverage follows the ANCHOR, NOT the live playhead: the engine
+            // decodes thumbnails for the whole rendered band (anchor ± half-span),
+            // and that band only moves on a re-anchor / zoom. Keying on the live
+            // playhead is WRONG once the playhead updates at frame-rate (smooth
+            // playback): the 120ms debounce would keep resetting every frame and
+            // NEVER fire during continuous playback, so the strip would scroll into
+            // un-decoded band and go blank. filmAnchor changes exactly when a fresh
+            // fill span is needed. Debounced (120ms) so a zoom/anchor burst
+            // coalesces into one report.
+            val anchorForFill = filmAnchor
+            LaunchedEffect(anchorForFill, pps, widthPx) {
+                if (anchorForFill == null) return@LaunchedEffect
                 kotlinx.coroutines.delay(120L)
-                val leftUs = (centerX / pxPerUs).toLong()
-                val rightUs = ((widthPx - centerX) / pxPerUs).toLong()
-                val loUs = (playheadUs - leftUs).coerceAtLeast(0L)
-                val hiUs = playheadUs + rightUs
+                val halfSpanUs = ((FILM_SPAN / 2f) * widthPx / pxPerUs).toLong()
+                val loUs = (anchorForFill.first - halfSpanUs).coerceAtLeast(0L)
+                val hiUs = anchorForFill.first + halfSpanUs
                 onIntent(EditorIntent.SetFilmstripView(loUs, hiUs, pps))
             }
         }
 
-        // Push the Filmstrip render center immediately (un-debounced) on every
-        // playhead change (ADR-0044): the engine locks the strip to this, so it
-        // tracks the ruler with zero latency during a scrub. Cheap synchronous
-        // hop (VM → JNI → Compositor mutex); the debounced view above only steers
-        // which range gets FILLED.
-        LaunchedEffect(playheadUs) {
-            onIntent(EditorIntent.SetFilmstripCenter(playheadUs))
-        }
-
         fun usToX(us: Long) = centerX + (us - playheadUs) * pxPerUs
 
-        // Filmstrip Surface (ADR-0044): the engine's SECOND GL output window, laid
-        // over the main-video band. setZOrderOnTop(true) composites it ABOVE the
-        // Canvas clip fills (so engine-drawn thumbnails are visible), while the
-        // Canvas — added AFTER this in the Box — keeps ALL pointer input, so the
-        // timeline scrub/zoom/move gestures are unaffected. v1 clears a debug
-        // colour to prove the host Surface → engine GL → present pipeline.
-        FilmstripSurface(
-            onIntent = onIntent,
+        // Host scroll of the pre-rendered band. The engine tiled it centred on the
+        // current anchor (filmAnchor.first); translating by (anchor − playhead)·pxPerUs
+        // puts that column where usToX(anchor) is, so the strip shares usToX with the
+        // ruler and stays frame-locked to the Canvas below (uses the CURRENT-frame
+        // playhead). A re-anchor flips this immediately; the engine re-tiles a beat
+        // later, so a re-anchor can briefly flash — accepted for now.
+        val filmTranslateX = filmAnchor?.let { (it.first - playheadUs) * pxPerUs } ?: 0f
+        // Captured here (BoxWithConstraints scope) so the nested Box's BoxScope can
+        // use it — maxWidth isn't reachable as an implicit receiver inside the Box.
+        val filmSurfaceWidth = maxWidth * FILM_SPAN.toInt()
+
+        // Filmstrip Surface (ADR-0044 / host ADR-0007): the engine's SECOND GL
+        // output, laid over the main-video band. Uses AndroidEmbeddedExternalSurface
+        // (TextureView-level, IN-APP composited) — NOT a z-ordered SurfaceView — so
+        // the engine's thumbnails and the Compose overlay (ruler / selection /
+        // playhead) land in ONE window buffer and present atomically.
+        //
+        // Placement is DETERMINISTIC and must not depend on how Box aligns an
+        // over-sized child: a viewport-sized, clipped wrapper CENTRES the FILM_SPAN×
+        // Surface (Alignment.Center → its centre sits on the band centre = the
+        // playhead column when translationX==0), and the ONLY horizontal positioning
+        // is [filmTranslateX] = (anchor − playhead)·pxPerUs. The engine tiles the
+        // band centred on the anchor, so screen-x of time t becomes
+        // centreX + (t−anchor)·pps + (anchor−playhead)·pps = usToX(t) — the strip
+        // shares usToX with the ruler, frame-locked (no jitter). The wide margins
+        // are the pre-rendered off-screen band that slides in without re-tiling.
+        // (Earlier bugs: a plain width() was clamped to 1× by the parent, and a
+        // manual −margin offset double-shifted because Box doesn't place an
+        // over-sized child at 0 — hence this wrapper.)
+        Box(
             modifier = Modifier
                 .offset { IntOffset(0, videoTop.roundToInt()) }
                 .fillMaxWidth()
-                .height(VideoH),
-        )
+                .height(VideoH)
+                .clipToBounds(),
+            contentAlignment = Alignment.Center,
+        ) {
+            FilmstripSurface(
+                onIntent = onIntent,
+                modifier = Modifier
+                    .requiredWidth(filmSurfaceWidth)
+                    .fillMaxHeight()
+                    .graphicsLayer { translationX = filmTranslateX },
+            )
+        }
 
         Canvas(
             modifier = Modifier
@@ -824,17 +893,29 @@ private fun formatUs(us: Long): String {
 }
 
 /**
- * The engine's Filmstrip Surface (ADR-0044) — a [android.view.SurfaceView] handed
- * to the native FilmstripRenderer, which owns a second GL output window in the
- * shared-EGL group and tiles Filmstrip Cache thumbnails into it.
+ * The engine's Filmstrip Surface (ADR-0044 / host ADR-0007) — an
+ * [AndroidEmbeddedExternalSurface] whose [android.view.Surface] is handed to the
+ * native FilmstripRenderer, which owns a second GL output in the shared-EGL group
+ * and tiles Filmstrip Cache thumbnails into it.
  *
- * setZOrderOnTop(true): the surface composites ABOVE the Compose window (the
- * timeline Canvas), so engine-drawn pixels are visible over the clip band. Touch
- * is unaffected — this view is non-clickable/non-focusable and the gesture Canvas
- * sits after it in the Box, so Compose hit-testing still routes all pointer input
- * to the Canvas. The surface lifecycle mirrors the preview SurfaceView: attach on
- * created/changed, detach (null) on destroyed; the renderer swaps its EGL window
- * on its own render thread.
+ * WHY Embedded (TextureView-level), not a z-ordered [android.view.SurfaceView]:
+ * an Embedded surface composites IN-APP (HWUI), so the engine's thumbnails are
+ * drawn into the SAME window buffer as the Compose overlay (ruler / selection /
+ * playhead) and present as one atomic frame. A SurfaceView is an INDEPENDENT
+ * SurfaceFlinger layer with its own buffer stream — the two layers get paired per
+ * frame by the system on differing, wobbling latencies, so the thumbnails drift
+ * against the ruler frame-to-frame (the visible "jitter" during scrub/playback).
+ * Same-window composition welds their relative position, killing the jitter. Cost:
+ * a TextureView is ~1 frame behind (a STABLE offset, not jitter) and pays an extra
+ * in-app composite — negligible for a filmstrip (not 60fps video). See host
+ * ADR-0007 §1, which chose this from the start.
+ *
+ * isOpaque = false: the engine clears transparent and draws only opaque thumbnail
+ * quads, so gaps / before-start / after-end let the Compose timeline background
+ * show through instead of an opaque band overhanging the clip.
+ *
+ * Lifecycle mirrors the preview surface: attach on create/change, detach (null)
+ * on destroy; the renderer swaps its EGL window on its own render thread.
  */
 @Composable
 private fun FilmstripSurface(
@@ -842,32 +923,18 @@ private fun FilmstripSurface(
     modifier: Modifier = Modifier,
 ) {
     val cb = rememberUpdatedState(onIntent)
-    AndroidView(
+    AndroidEmbeddedExternalSurface(
         modifier = modifier,
-        factory = { ctx ->
-            android.view.SurfaceView(ctx).apply {
-                setZOrderOnTop(true)
-                // TRANSLUCENT so the engine can blend thumbnails over the Compose
-                // timeline: outside a clip (before start / after end) and in unfilled
-                // gaps the surface stays transparent instead of showing an opaque
-                // full-width band that overhangs the actual clip on both sides.
-                holder.setFormat(android.graphics.PixelFormat.TRANSLUCENT)
-                isClickable = false
-                isFocusable = false
-                holder.addCallback(object : android.view.SurfaceHolder.Callback {
-                    override fun surfaceCreated(h: android.view.SurfaceHolder) {
-                        cb.value(EditorIntent.SetFilmstripSurface(h.surface))
-                    }
-                    override fun surfaceChanged(
-                        h: android.view.SurfaceHolder, format: Int, width: Int, height: Int,
-                    ) {
-                        cb.value(EditorIntent.SetFilmstripSurface(h.surface))
-                    }
-                    override fun surfaceDestroyed(h: android.view.SurfaceHolder) {
-                        cb.value(EditorIntent.SetFilmstripSurface(null))
-                    }
-                })
+        isOpaque = false,
+    ) {
+        onSurface { surface, _, _ ->
+            cb.value(EditorIntent.SetFilmstripSurface(surface))
+            surface.onChanged { _, _ ->
+                cb.value(EditorIntent.SetFilmstripSurface(surface))
             }
-        },
-    )
+            surface.onDestroyed {
+                cb.value(EditorIntent.SetFilmstripSurface(null))
+            }
+        }
+    }
 }

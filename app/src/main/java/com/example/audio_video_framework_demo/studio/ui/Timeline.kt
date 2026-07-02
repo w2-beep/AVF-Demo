@@ -804,6 +804,21 @@ fun Timeline(
                 else (sel.sourceInUs.toDouble() / trimSpeed).toFloat() * pxPerUs
             val leftExtendPx = minOf(leftExtendBySrcPx, sel.timelineStartUs.toFloat() * pxPerUs)
 
+            // Gesture-restart key for the trim handles. The onDrag/onDragEnd closures
+            // capture `sel` + the clamps above; Compose only re-runs a pointerInput
+            // (re-binding those captures) when a key changes. Keying on sel.id + pps
+            // alone left the closures pinned to the FIRST selection snapshot, so after
+            // a commit every later drag re-based off the ORIGINAL (untrimmed) source —
+            // the clip sprang back toward full length on release ("弹回") and the strip
+            // tiled past the handle to the old source end ("冒"). Include every field
+            // the captures derive from so the closures refresh after each commit. Safe:
+            // a trim drag only pushes a native preview (never mutates sel) mid-gesture,
+            // so this key is stable during a drag and re-keys only BETWEEN drags.
+            val trimGestureKey = arrayOf<Any?>(
+                sel.id, pps, sel.sourceInUs, sel.sourceOutUs, sel.sourceDurationUs,
+                sel.timelineStartUs, sel.stillDurationUs, sel.speed,
+            )
+
             // 剪映-style selection: ONE live frame. The white border AND both handles
             // are positioned from the SAME live geometry (base + trim offsets), so
             // dragging a handle extends the whole frame with it (the 伸缩 animation)
@@ -848,7 +863,7 @@ fun Timeline(
                     .size(HandleW, selHdp)
                     .clip(leftHandleShape)
                     .background(StudioColors.SelectionBorder)
-                    .pointerInput(sel.id, pps) {
+                    .pointerInput(keys = trimGestureKey) {
                         detectDragGestures(
                             onDragEnd = {
                                 commitLeftTrim(sel, trimLeftPx, pxPerUs, onIntent)
@@ -876,7 +891,7 @@ fun Timeline(
                     .size(HandleW, selHdp)
                     .clip(rightHandleShape)
                     .background(StudioColors.SelectionBorder)
-                    .pointerInput(sel.id, pps) {
+                    .pointerInput(keys = trimGestureKey) {
                         detectDragGestures(
                             onDragEnd = {
                                 commitRightTrim(sel, trimRightPx, pxPerUs, onIntent)

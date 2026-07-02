@@ -95,6 +95,7 @@ class StudioActivity : ComponentActivity() {
                 StudioScreen(
                     state = state,
                     onIntent = vm::dispatch,
+                    filmPresented = vm.filmPresented,
                     onSurfaceAvailable = vm::onSurfaceAvailable,
                     onSurfaceDestroyed = vm::onSurfaceDestroyed,
                     onImportClick = {

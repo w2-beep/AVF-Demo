@@ -52,6 +52,7 @@ import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
+import com.example.audio_video_framework_demo.shared.AvfLog
 import com.example.audio_video_framework_demo.studio.EditorIntent
 import com.example.audio_video_framework_demo.studio.StudioUiState
 import com.example.audio_video_framework_demo.studio.model.EditClip
@@ -93,6 +94,11 @@ private const val MAX_OVERLAY_LANES = com.example.audio_video_framework_demo.stu
 // only needed when the playhead nears the pre-rendered edge (ADR-0044 / ADR-0007).
 private const val FILM_SPAN = 3f
 
+// Tag for the double-buffer anchor state-machine logs (ADR-0044 / ADR-0007), routed
+// to the unified device log via AvfLog so re-anchor/swap events sit next to the
+// engine's "filmstrip anchor[k]" / "filmstrip presented[k]" lines.
+private const val FILM_TAG = "avf.Filmstrip2B"
+
 /**
  * 剪映-model Timeline: a fixed center playhead with content that scrolls under it
  * (drag = seek, pinch = zoom px/s). Tap selects a Clip; the selected Clip shows
@@ -103,6 +109,7 @@ private const val FILM_SPAN = 3f
 fun Timeline(
     state: StudioUiState,
     onIntent: (EditorIntent) -> Unit,
+    filmPresented: kotlinx.coroutines.flow.Flow<Long> = kotlinx.coroutines.flow.emptyFlow(),
     modifier: Modifier = Modifier,
     thumbnails: ThumbnailProvider = PlaceholderThumbnails,
 ) {
@@ -194,88 +201,146 @@ fun Timeline(
         val textRowPx = with(density) { TextRowH.toPx() }
         val textTopScreen = textTop - scrollY
 
-        // --- Filmstrip anchor + host-driven scroll (ADR-0044 / host ADR-0007) -----
+        // --- Filmstrip DOUBLE-BUFFER anchor (ADR-0044 / host ADR-0007) ------------
         // The strip's on-screen scroll is a HOST Compose translation keyed on the
-        // LIVE playhead — NOT the engine chasing the playhead per tick. That is what
-        // kills the jitter: the thumbnails and the ruler now derive their X from the
-        // SAME playheadUs in the SAME Compose frame (exactly like the placeholder
-        // strip did before), so they cannot drift relative to each other.
+        // LIVE playhead (thumbnails + ruler derive X from the SAME playheadUs in the
+        // SAME frame → no jitter). The engine tiles a band FILM_SPAN× the viewport
+        // ONCE per low-frequency ANCHOR; the host slides it with translationX.
         //
-        // The engine renders the strip ONCE per low-frequency ANCHOR, spanning a band
-        // FILM_SPAN× wider than the viewport (see the widened Surface below). The host
-        // slides that pre-rendered band with graphicsLayer.translationX; the engine is
-        // re-anchored only when the playhead nears the edge of the rendered span (or
-        // the zoom changes). anchor = (anchorUs, anchorPps): the pps it was tiled at,
-        // so a zoom forces a re-tile (the tiling is scale-specific).
-        var filmAnchor by remember { mutableStateOf<Pair<Long, Float>?>(null) }
-        // Re-anchor before the playhead can scroll the pre-rendered band off-screen.
-        // Band half-width is (FILM_SPAN/2)×widthPx; keep a safety margin so the
-        // viewport never reaches the un-rendered edge. Small back-and-forth seeks
-        // (the reported jitter case) stay well inside this, so they never re-anchor
-        // and scroll perfectly smoothly.
-        val reanchorPx = widthPx * ((FILM_SPAN - 1f) / 2f - 0.2f)
+        // To make a re-anchor FLASH-FREE we keep TWO engine surfaces (two anchors):
+        //   • displayedAnchor — the band on-screen; drives the visible layer.
+        //   • pendingAnchor    — the next anchor pre-rendered into the SPARE layer.
+        // We prepare the spare early; when the engine reports it presented
+        // (state.filmPresentedAnchorUs) we flip visibility + translation of both
+        // layers in ONE recomposition — the visible pixels are identical across the
+        // swap (same clip/cache, same playhead), so there is no flash.
+        // anchor = (anchorUs, anchorPps): pps it was tiled at (a zoom → scaleX).
+        var displayedAnchor by remember { mutableStateOf<Pair<Long, Float>?>(null) }
+        var pendingAnchor by remember { mutableStateOf<Pair<Long, Float>?>(null) }
+        var visibleIndex by remember { mutableStateOf(0) }
+
+        // Band half-coverage (playhead-relative) is (FILM_SPAN/2 − 0.5)×widthPx = w.
+        val prepareThresholdPx = widthPx * 0.45f                       // start prepare
+        val hardEdgePx = widthPx * ((FILM_SPAN - 1f) / 2f - 0.1f)      // ~0.9w force-swap
+        val jumpPx = widthPx * ((FILM_SPAN - 1f) / 2f)                 // ~1.0w hard re-anchor
         if (widthPx > 0f && pxPerUs > 0f) {
             LaunchedEffect(playheadUs, pps, widthPx) {
-                val cur = filmAnchor
-                val need = cur == null || cur.second != pps ||
-                    kotlin.math.abs((playheadUs - cur.first) * pxPerUs) > reanchorPx
-                if (need) {
-                    filmAnchor = playheadUs to pps
-                    onIntent(EditorIntent.SetFilmstripCenter(playheadUs))
+                val disp = displayedAnchor
+                if (disp == null) {                       // first anchor → visible[0]
+                    visibleIndex = 0
+                    displayedAnchor = playheadUs to pps
+                    AvfLog.info(FILM_TAG, "init anchor[0]=${playheadUs / 1000}ms pps=$pps")
+                    onIntent(EditorIntent.SetFilmstripAnchor(0, playheadUs))
+                    return@LaunchedEffect
+                }
+                val driftPx = kotlin.math.abs((playheadUs - disp.first) * pxPerUs)
+                val spare = 1 - visibleIndex
+                when {
+                    driftPx > jumpPx -> {
+                        // Big jump (tap ruler / seek): viewport already off the band —
+                        // no seamless swap possible, hard re-anchor the VISIBLE surface.
+                        AvfLog.info(FILM_TAG, "JUMP hard-reanchor vis[$visibleIndex]=" +
+                            "${playheadUs / 1000}ms drift=${driftPx.toInt()}px")
+                        pendingAnchor = null
+                        displayedAnchor = playheadUs to pps
+                        onIntent(EditorIntent.SetFilmstripAnchor(visibleIndex, playheadUs))
+                    }
+                    driftPx > prepareThresholdPx -> {
+                        // Continuous drift: pre-render the next anchor into the SPARE
+                        // ONCE per cycle (held until the swap — NOT re-chased every
+                        // frame, which would thrash the spare during playback); the
+                        // swap happens on the presented callback below.
+                        if (pendingAnchor == null) {
+                            pendingAnchor = playheadUs to pps
+                            AvfLog.info(FILM_TAG, "prepare spare[$spare]=" +
+                                "${playheadUs / 1000}ms drift=${driftPx.toInt()}px")
+                            onIntent(EditorIntent.SetFilmstripAnchor(spare, playheadUs))
+                        }
+                        // Fallback: if the spare hasn't presented by ~0.9w, swap anyway
+                        // (a momentary partial band beats scrolling into blank).
+                        if (driftPx > hardEdgePx) {
+                            AvfLog.info(FILM_TAG, "HARD-EDGE force-swap -> vis[$spare] " +
+                                "drift=${driftPx.toInt()}px (spare not presented yet)")
+                            displayedAnchor = pendingAnchor ?: (playheadUs to pps)
+                            pendingAnchor = null
+                            visibleIndex = spare
+                        }
+                    }
+                }
+                // Zoom settle: the tiling is scale-specific, so re-tile at the new
+                // pps. Debounced by this effect restarting on every pinch step (each
+                // cancels the delay) → fires ~150ms after the LAST zoom; scaleX gives
+                // the live stretch meanwhile (对齐剪映). Skipped if a branch above
+                // already re-anchored to the current pps.
+                if (displayedAnchor?.second != pps) {
+                    kotlinx.coroutines.delay(150L)
+                    AvfLog.info(FILM_TAG, "zoom-settle re-tile vis[$visibleIndex]=" +
+                        "${playheadUs / 1000}ms pps=$pps")
+                    displayedAnchor = playheadUs to pps
+                    onIntent(EditorIntent.SetFilmstripAnchor(visibleIndex, playheadUs))
                 }
             }
 
-            // Fill coverage follows the ANCHOR, NOT the live playhead: the engine
-            // decodes thumbnails for the whole rendered band (anchor ± half-span),
-            // and that band only moves on a re-anchor / zoom. Keying on the live
-            // playhead is WRONG once the playhead updates at frame-rate (smooth
-            // playback): the 120ms debounce would keep resetting every frame and
-            // NEVER fire during continuous playback, so the strip would scroll into
-            // un-decoded band and go blank. filmAnchor changes exactly when a fresh
-            // fill span is needed. Debounced (120ms) so a zoom/anchor burst
-            // coalesces into one report.
-            val anchorForFill = filmAnchor
-            LaunchedEffect(anchorForFill, pps, widthPx) {
-                if (anchorForFill == null) return@LaunchedEffect
+            // Flash-free swap: collect the engine's Anchor-Presented EVENTS (a
+            // SharedFlow, NOT a coalescing state field — two renderers can present
+            // in one frame and a single state value would drop the swap trigger,
+            // wedging pendingAnchor). When the SPARE's pending anchor presents, flip
+            // visibility + translation of both layers in ONE recomposition (atomic).
+            // Keyed on Unit so the collector spans recompositions; pendingAnchor /
+            // visibleIndex are read live from their MutableState on each event.
+            LaunchedEffect(Unit) {
+                filmPresented.collect { anchorUs ->
+                    val pend = pendingAnchor ?: return@collect
+                    if (anchorUs == pend.first) {
+                        val to = 1 - visibleIndex
+                        AvfLog.info(FILM_TAG, "SWAP presented=${anchorUs / 1000}ms" +
+                            " -> vis[$to] (flash-free)")
+                        displayedAnchor = pend
+                        pendingAnchor = null
+                        visibleIndex = to
+                    }
+                }
+            }
+
+            // Fill coverage = UNION of both bands (displayed ∪ pending) so the spare's
+            // leading margin is decoded before the swap and the displayed band is not
+            // evicted out from under itself. Debounced (120ms) to coalesce bursts.
+            LaunchedEffect(displayedAnchor, pendingAnchor, pps, widthPx) {
+                val d = displayedAnchor ?: return@LaunchedEffect
                 kotlinx.coroutines.delay(120L)
                 val halfSpanUs = ((FILM_SPAN / 2f) * widthPx / pxPerUs).toLong()
-                val loUs = (anchorForFill.first - halfSpanUs).coerceAtLeast(0L)
-                val hiUs = anchorForFill.first + halfSpanUs
+                val centers = listOfNotNull(d.first, pendingAnchor?.first)
+                val loUs = (centers.min() - halfSpanUs).coerceAtLeast(0L)
+                val hiUs = centers.max() + halfSpanUs
                 onIntent(EditorIntent.SetFilmstripView(loUs, hiUs, pps))
             }
         }
 
         fun usToX(us: Long) = centerX + (us - playheadUs) * pxPerUs
 
-        // Host scroll of the pre-rendered band. The engine tiled it centred on the
-        // current anchor (filmAnchor.first); translating by (anchor − playhead)·pxPerUs
-        // puts that column where usToX(anchor) is, so the strip shares usToX with the
-        // ruler and stays frame-locked to the Canvas below (uses the CURRENT-frame
-        // playhead). A re-anchor flips this immediately; the engine re-tiles a beat
-        // later, so a re-anchor can briefly flash — accepted for now.
-        val filmTranslateX = filmAnchor?.let { (it.first - playheadUs) * pxPerUs } ?: 0f
+        // Per-layer transform. Each surface maps time t to screen-x
+        //   centreX + scaleX·(t−anchor)·anchorPps + translationX
+        // With scaleX = pps/anchorPps and translationX = (anchor−playhead)·pxPerUs
+        // (CURRENT pps), this collapses to usToX(t) — frame-locked to the ruler at
+        // any zoom (scaleX absorbs a mid-pinch zoom until the settle re-tile).
+        fun transformFor(a: Pair<Long, Float>?): Pair<Float, Float> {
+            if (a == null) return 0f to 1f
+            val tx = (a.first - playheadUs) * pxPerUs
+            val sx = if (a.second > 0f) pps / a.second else 1f
+            return tx to sx
+        }
+        val (dispTx, dispSx) = transformFor(displayedAnchor)
+        val (pendTx, pendSx) = transformFor(pendingAnchor)
         // Captured here (BoxWithConstraints scope) so the nested Box's BoxScope can
         // use it — maxWidth isn't reachable as an implicit receiver inside the Box.
         val filmSurfaceWidth = maxWidth * FILM_SPAN.toInt()
 
-        // Filmstrip Surface (ADR-0044 / host ADR-0007): the engine's SECOND GL
-        // output, laid over the main-video band. Uses AndroidEmbeddedExternalSurface
-        // (TextureView-level, IN-APP composited) — NOT a z-ordered SurfaceView — so
-        // the engine's thumbnails and the Compose overlay (ruler / selection /
-        // playhead) land in ONE window buffer and present atomically.
-        //
-        // Placement is DETERMINISTIC and must not depend on how Box aligns an
-        // over-sized child: a viewport-sized, clipped wrapper CENTRES the FILM_SPAN×
-        // Surface (Alignment.Center → its centre sits on the band centre = the
-        // playhead column when translationX==0), and the ONLY horizontal positioning
-        // is [filmTranslateX] = (anchor − playhead)·pxPerUs. The engine tiles the
-        // band centred on the anchor, so screen-x of time t becomes
-        // centreX + (t−anchor)·pps + (anchor−playhead)·pps = usToX(t) — the strip
-        // shares usToX with the ruler, frame-locked (no jitter). The wide margins
-        // are the pre-rendered off-screen band that slides in without re-tiling.
-        // (Earlier bugs: a plain width() was clamped to 1× by the parent, and a
-        // manual −margin offset double-shifted because Box doesn't place an
-        // over-sized child at 0 — hence this wrapper.)
+        // Two Filmstrip Surfaces (ADR-0044 double-buffer), both engine GL outputs over
+        // the main-video band, using AndroidEmbeddedExternalSurface (TextureView-level,
+        // IN-APP composited) so thumbnails + Compose overlay present atomically. The
+        // visible one is alpha=1 with the displayed transform; the spare is alpha=0
+        // (still rendered → pre-warmed) with the pending transform. On a swap both
+        // flip in the same recomposition, so the visible pixels never jump.
         Box(
             modifier = Modifier
                 .offset { IntOffset(0, videoTop.roundToInt()) }
@@ -284,13 +349,23 @@ fun Timeline(
                 .clipToBounds(),
             contentAlignment = Alignment.Center,
         ) {
-            FilmstripSurface(
-                onIntent = onIntent,
-                modifier = Modifier
-                    .requiredWidth(filmSurfaceWidth)
-                    .fillMaxHeight()
-                    .graphicsLayer { translationX = filmTranslateX },
-            )
+            for (target in 0..1) {
+                val shown = target == visibleIndex
+                val tx = if (shown) dispTx else pendTx
+                val sx = if (shown) dispSx else pendSx
+                FilmstripSurface(
+                    target = target,
+                    onIntent = onIntent,
+                    modifier = Modifier
+                        .requiredWidth(filmSurfaceWidth)
+                        .fillMaxHeight()
+                        .graphicsLayer {
+                            translationX = tx
+                            scaleX = sx
+                            alpha = if (shown) 1f else 0f
+                        },
+                )
+            }
         }
 
         Canvas(
@@ -919,6 +994,7 @@ private fun formatUs(us: Long): String {
  */
 @Composable
 private fun FilmstripSurface(
+    target: Int,
     onIntent: (EditorIntent) -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -928,12 +1004,12 @@ private fun FilmstripSurface(
         isOpaque = false,
     ) {
         onSurface { surface, _, _ ->
-            cb.value(EditorIntent.SetFilmstripSurface(surface))
+            cb.value(EditorIntent.SetFilmstripSurface(target, surface))
             surface.onChanged { _, _ ->
-                cb.value(EditorIntent.SetFilmstripSurface(surface))
+                cb.value(EditorIntent.SetFilmstripSurface(target, surface))
             }
             surface.onDestroyed {
-                cb.value(EditorIntent.SetFilmstripSurface(null))
+                cb.value(EditorIntent.SetFilmstripSurface(target, null))
             }
         }
     }

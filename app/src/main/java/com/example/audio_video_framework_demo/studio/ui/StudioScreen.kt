@@ -73,6 +73,7 @@ import com.example.audio_video_framework_demo.studio.StudioUiState
 fun StudioScreen(
     state: StudioUiState,
     onIntent: (EditorIntent) -> Unit,
+    filmPresented: kotlinx.coroutines.flow.Flow<Long> = kotlinx.coroutines.flow.emptyFlow(),
     onSurfaceAvailable: (Surface) -> Unit,
     onSurfaceDestroyed: () -> Unit,
     onImportClick: () -> Unit,
@@ -188,6 +189,7 @@ fun StudioScreen(
                 Timeline(
                     state = state,
                     onIntent = onIntent,
+                    filmPresented = filmPresented,
                     modifier = Modifier
                         .fillMaxWidth()
                         .background(StudioColors.Background),

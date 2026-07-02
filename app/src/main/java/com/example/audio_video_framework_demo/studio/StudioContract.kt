@@ -162,16 +162,20 @@ sealed interface EditorIntent {
         val pxPerSecond: Float,
     ) : EditorIntent
 
-    // Push the Filmstrip RENDER center (playhead timeline-time, microseconds)
-    // directly — un-debounced, bypassing the seek worker — so the strip pixel-locks
-    // to the ruler during a scrub with zero latency (ADR-0044). Distinct from
-    // SetFilmstripView, which is debounced and only steers FILL coverage.
-    data class SetFilmstripCenter(val centerUs: Long) : EditorIntent
+    // Set the Filmstrip Anchor (playhead timeline-time, microseconds) for
+    // double-buffer target [k] (0/1) — the engine tiles that renderer's band around
+    // it and reports back when presented, so the host swaps a background-prepared
+    // band in flash-free (ADR-0044 double-buffer). Distinct from SetFilmstripView,
+    // which is debounced and only steers FILL coverage.
+    data class SetFilmstripAnchor(val target: Int, val centerUs: Long) : EditorIntent
 
-    // Attach / detach the Filmstrip Surface (ADR-0044) — the second engine output
-    // window (over the timeline's video band) where thumbnails are drawn. null on
-    // Compose surface destroyed.
-    data class SetFilmstripSurface(val surface: android.view.Surface?) : EditorIntent
+    // Attach / detach Filmstrip Surface [target] (0/1) (ADR-0044 double-buffer) — one
+    // of two engine output windows over the timeline's video band where thumbnails
+    // are drawn. null on Compose surface destroyed.
+    data class SetFilmstripSurface(
+        val target: Int,
+        val surface: android.view.Surface?,
+    ) : EditorIntent
 
     // --- export / misc ---
     object Export : EditorIntent

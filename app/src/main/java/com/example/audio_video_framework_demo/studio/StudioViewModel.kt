@@ -17,9 +17,13 @@ import com.example.audio_video_framework_demo.studio.model.apply
 import com.example.audio_video_framework_demo.studio.model.mapClip
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -37,6 +41,17 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
     private val engine = TimelineEngine()
     private val _state = MutableStateFlow(StudioUiState())
     val state: StateFlow<StudioUiState> = _state.asStateFlow()
+
+    // Filmstrip "Anchor Presented" as an EVENT stream, NOT a state field: two
+    // renderers can present in the SAME frame (e.g. the visible band's first paint
+    // + the spare's), and a single coalescing StateFlow value would drop all but
+    // the last — losing the swap trigger and wedging pendingAnchor forever
+    // (ADR-0044). A buffered SharedFlow delivers every anchor so the host's
+    // double-buffer swap sees the one it's waiting for.
+    private val _filmPresented = MutableSharedFlow<Long>(
+        extraBufferCapacity = 32, onBufferOverflow = BufferOverflow.DROP_OLDEST,
+    )
+    val filmPresented: SharedFlow<Long> = _filmPresented.asSharedFlow()
 
     private val undoStack = ArrayDeque<EditProject>()
     private val redoStack = ArrayDeque<EditProject>()
@@ -118,6 +133,14 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
                 // Export tears down the preview graph; rebuild to restore it.
                 viewModelScope.launch { rebuildNow() }
             }
+            override fun onFilmstripAnchorPresented(anchorUs: Long) {
+                // Fires on a render thread. Emit as an event (tryEmit is non-
+                // suspending + thread-safe) so co-incident presents from BOTH
+                // renderers are each delivered — the Timeline's double-buffer state
+                // machine matches this against its pending anchor and swaps
+                // flash-free (ADR-0044 / ADR-0007).
+                _filmPresented.tryEmit(anchorUs)
+            }
         }
     }
 
@@ -188,8 +211,8 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
                     intent.visibleHiUs / 1000L,
                     intent.pxPerSecond.toDouble(),
                 )
-            is EditorIntent.SetFilmstripCenter -> engine.setFilmstripCenter(intent.centerUs)
-            is EditorIntent.SetFilmstripSurface -> engine.setFilmstripSurface(intent.surface)
+            is EditorIntent.SetFilmstripAnchor -> engine.setFilmstripAnchor(intent.target, intent.centerUs)
+            is EditorIntent.SetFilmstripSurface -> engine.setFilmstripSurface(intent.target, intent.surface)
 
             EditorIntent.Export -> onExport()
             EditorIntent.ConsumeMessage -> _state.update { it.copy(message = null) }

@@ -34,6 +34,14 @@ class NativeEditor {
         fun onFirstFrameRendered() {}
 
         /**
+         * ADR-0044 (double-buffer anchor): a Filmstrip Band for [anchorUs] has been
+         * presented onto its surface. Fires on a render thread; marshal to the UI
+         * thread before touching Compose state. The host swaps a background-prepared
+         * band in flash-free once the presented anchor matches the pending one.
+         */
+        fun onFilmstripAnchorPresented(anchorUs: Long) {}
+
+        /**
          * Export progress in [0, 1], fired repeatedly on avf's notify thread
          * while [startExport] runs. Marshal to the UI thread before touching
          * views.
@@ -479,25 +487,27 @@ class NativeEditor {
     }
 
     /**
-     * Push the Filmstrip render center (playhead timeline-time, microseconds)
-     * directly — un-debounced, bypassing the seek worker — so the strip pixel-locks
-     * to the ruler with zero latency during a scrub (ADR-0044).
+     * ADR-0044 (double-buffer anchor): set the Filmstrip Anchor (playhead
+     * timeline-time, microseconds) for double-buffer target [k] (0/1) — the engine
+     * tiles renderer [k]'s band around it and reports onFilmstripAnchorPresented
+     * after the swap. The host renders the next anchor into the SPARE surface,
+     * then reveals it flash-free.
      */
-    fun setFilmstripCenter(centerUs: Long): Boolean {
+    fun setFilmstripAnchor(k: Int, centerUs: Long): Boolean {
         if (handle == 0L) return false
-        return nativeSetFilmstripCenter(handle, centerUs)
+        return nativeSetFilmstripAnchor(handle, k, centerUs)
     }
 
     /**
-     * Attach / swap / detach the Filmstrip Surface (ADR-0044) — a SECOND output
-     * window beside the preview SurfaceView, where the engine renders tiled
-     * timeline thumbnails. Pass null to detach (Compose surface destroyed); a new
-     * Surface attaches or swaps in place on the render thread. Safe before or
+     * Attach / swap / detach Filmstrip Surface [k] (ADR-0044 double-buffer) — one of
+     * TWO output windows beside the preview SurfaceView, where the engine renders
+     * tiled timeline thumbnails. Pass null to detach (Compose surface destroyed); a
+     * new Surface attaches or swaps in place on the render thread. Safe before or
      * after [prepare]; a pre-prepare surface is adopted when the timeline builds.
      */
-    fun setFilmstripSurface(surface: Surface?): Boolean {
+    fun setFilmstripSurface(k: Int, surface: Surface?): Boolean {
         if (handle == 0L) return false
-        return nativeSetFilmstripSurface(handle, surface)
+        return nativeSetFilmstripSurface(handle, k, surface)
     }
 
     /**
@@ -597,7 +607,7 @@ class NativeEditor {
     private external fun nativeSetListener(handle: Long, listener: Listener?)
     private external fun nativeSetPreviewSurface(handle: Long, surface: Surface?): Boolean
     private external fun nativeRebindPreviewSurface(handle: Long, surface: Surface?): Boolean
-    private external fun nativeSetFilmstripSurface(handle: Long, surface: Surface?): Boolean
+    private external fun nativeSetFilmstripSurface(handle: Long, k: Int, surface: Surface?): Boolean
     private external fun nativeAddClip(
         handle: Long, sourceUri: String, effects: Array<EffectInstance>,
     ): Boolean
@@ -669,7 +679,7 @@ class NativeEditor {
     private external fun nativeSetFilmstripView(
         handle: Long, visibleLoMs: Long, visibleHiMs: Long, pxPerSec: Double,
     ): Boolean
-    private external fun nativeSetFilmstripCenter(handle: Long, centerUs: Long): Boolean
+    private external fun nativeSetFilmstripAnchor(handle: Long, k: Int, centerUs: Long): Boolean
     private external fun nativeStartExport(
         handle: Long, outputUrl: String, codec: String,
         width: Int, height: Int, fps: Int, videoBitrateBps: Int,

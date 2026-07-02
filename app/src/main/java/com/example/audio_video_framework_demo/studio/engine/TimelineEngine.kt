@@ -22,6 +22,8 @@ class TimelineEngine {
         fun onEos() {}
         fun onExportProgress(progress: Double) {}
         fun onExportDone(success: Boolean, message: String) {}
+        /** ADR-0044: a Filmstrip Band for [anchorUs] is on-screen (double-buffer). */
+        fun onFilmstripAnchorPresented(anchorUs: Long) {}
     }
 
     var events: Events? = null
@@ -33,7 +35,19 @@ class TimelineEngine {
     // preview SurfaceView, which is what triggers the first rebuild). We remember
     // the last handle here and (re)apply it after every [rebuild] prepare, since a
     // rebuild mints a fresh editor/Compositor/FilmstripRenderer. null = detached.
-    private var filmSurface: Surface? = null
+    // TWO surfaces for the double-buffer anchor (ADR-0044): index 0/1.
+    private val filmSurface = arrayOfNulls<Surface>(2)
+    // Stash the last Filmstrip anchors + view/zoom for the SAME reason as
+    // [filmSurface]: the host sets the initial anchor + view right after import,
+    // which RACES the first [rebuild] — if the editor doesn't exist yet the
+    // `editor?.` forward is silently dropped and the strip never fills until the
+    // user happens to re-trigger it (pan/scrub). A warm [reconcile] also mints a
+    // fresh Compositor whose filmstrip state resets to zero. We replay both here
+    // after every rebuild/reconcile so thumbnails appear from t=0 on import.
+    private val filmAnchorUs = longArrayOf(-1L, -1L)   // per-target, -1 = unset
+    private var filmViewLoMs = -1L
+    private var filmViewHiMs = -1L
+    private var filmViewPps = 0.0
     // The exact Surface the live [editor] was bound to (in [rebuild] via
     // setPreviewSurface). A warm [reconcile] keeps the editor's EGL/surface, so
     // if the preview SurfaceView was destroyed + recreated (e.g. the media
@@ -117,6 +131,9 @@ class TimelineEngine {
         override fun onEos() { events?.onEos() }
         override fun onExportProgress(progress: Double) { events?.onExportProgress(progress) }
         override fun onExportDone(success: Boolean, message: String) { events?.onExportDone(success, message) }
+        override fun onFilmstripAnchorPresented(anchorUs: Long) {
+            events?.onFilmstripAnchorPresented(anchorUs)
+        }
     }
 
     /**
@@ -145,10 +162,12 @@ class TimelineEngine {
         editor = e
         editorSurface = s
         surfaceDirty = false
-        // (Re)bind the Filmstrip Surface onto the fresh editor (ADR-0044). Its
-        // SurfaceView may have been created before this editor existed, so the
-        // stashed handle is applied here rather than lost.
-        filmSurface?.let { e.setFilmstripSurface(it) }
+        // (Re)apply BOTH Filmstrip Surfaces + the stashed anchors/view onto the
+        // fresh editor (ADR-0044 double-buffer). The host sets these right after
+        // import, which races this rebuild — applying the stash here (rather than
+        // relying on the dropped `editor?.` forwards) is what makes thumbnails
+        // appear from t=0 instead of only after the user pans.
+        replayFilmstripState(e)
         if (playheadUs > 0) e.seek(playheadUs / 1000L, interactive = false)
         return true
     }
@@ -182,6 +201,10 @@ class TimelineEngine {
             // Half-applied or unsupported edit — start clean from a full rebuild.
             return rebuild(project, playheadUs)
         }
+        // A warm reconcile mints a fresh Compositor whose filmstrip state resets;
+        // replay the stashed surfaces/anchors/view so the strip keeps its thumbnails
+        // across edits instead of blanking until the next pan.
+        replayFilmstripState(e)
         return true
     }
 
@@ -350,31 +373,56 @@ class TimelineEngine {
      * rung. Fill-only; the host debounces pan/zoom before calling this.
      */
     @Synchronized
-    fun setFilmstripView(visibleLoMs: Long, visibleHiMs: Long, pxPerSec: Double): Boolean =
-        editor?.setFilmstripView(
-            visibleLoMs.coerceAtLeast(0L), visibleHiMs.coerceAtLeast(0L), pxPerSec,
-        ) ?: false
+    fun setFilmstripView(visibleLoMs: Long, visibleHiMs: Long, pxPerSec: Double): Boolean {
+        filmViewLoMs = visibleLoMs.coerceAtLeast(0L)
+        filmViewHiMs = visibleHiMs.coerceAtLeast(0L)
+        filmViewPps = pxPerSec
+        return editor?.setFilmstripView(filmViewLoMs, filmViewHiMs, filmViewPps) ?: false
+    }
 
     /**
-     * Push the Filmstrip render center (playhead timeline-time, microseconds)
-     * directly (ADR-0044) — un-debounced so the strip pixel-locks to the ruler
-     * during a scrub without the seek-worker latency.
+     * Set the Filmstrip Anchor (playhead timeline-time, microseconds) for
+     * double-buffer target [k] (0/1) (ADR-0044). The host renders the next anchor
+     * into the SPARE surface and swaps it in flash-free once the engine reports
+     * onFilmstripAnchorPresented.
      */
     @Synchronized
-    fun setFilmstripCenter(centerUs: Long): Boolean =
-        editor?.setFilmstripCenter(centerUs.coerceAtLeast(0L)) ?: false
+    fun setFilmstripAnchor(k: Int, centerUs: Long): Boolean {
+        if (k < 0 || k >= filmAnchorUs.size) return false
+        val c = centerUs.coerceAtLeast(0L)
+        filmAnchorUs[k] = c
+        return editor?.setFilmstripAnchor(k, c) ?: false
+    }
 
     /**
-     * Attach / swap / detach the Filmstrip Surface (ADR-0044) — the engine's
-     * second output window where timeline thumbnails are drawn. Pass null to
-     * detach (Compose surface destroyed).
+     * Replay the stashed Filmstrip surfaces + anchors + view onto a freshly-minted
+     * [e] (ADR-0044). Called after every rebuild/reconcile because each mints a new
+     * Compositor/FilmstripRenderer whose filmstrip state starts empty; without this
+     * the import-time anchor/view (set before the editor existed) are lost and the
+     * strip stays blank until the user pans. Order: surfaces + anchors first, then
+     * the view — set_filmstrip_view is what enables the renderers' redraw + fill, so
+     * it must land after the anchors it should tile around.
+     */
+    private fun replayFilmstripState(e: NativeEditor) {
+        for (k in filmSurface.indices) filmSurface[k]?.let { e.setFilmstripSurface(k, it) }
+        for (k in filmAnchorUs.indices) if (filmAnchorUs[k] >= 0L) e.setFilmstripAnchor(k, filmAnchorUs[k])
+        if (filmViewHiMs > filmViewLoMs && filmViewPps > 0.0) {
+            e.setFilmstripView(filmViewLoMs, filmViewHiMs, filmViewPps)
+        }
+    }
+
+    /**
+     * Attach / swap / detach Filmstrip Surface [k] (ADR-0044 double-buffer) — one of
+     * the engine's two output windows where timeline thumbnails are drawn. Pass null
+     * to detach (Compose surface destroyed).
      */
     @Synchronized
-    fun setFilmstripSurface(surface: Surface?): Boolean {
+    fun setFilmstripSurface(k: Int, surface: Surface?): Boolean {
+        if (k < 0 || k >= filmSurface.size) return false
         // Stash so a pre-editor surfaceCreated (races the preview SurfaceView) is
         // (re)applied at the next rebuild; also forward live if an editor exists.
-        filmSurface = surface
-        return editor?.setFilmstripSurface(surface) ?: false
+        filmSurface[k] = surface
+        return editor?.setFilmstripSurface(k, surface) ?: false
     }
 
     fun positionMs(): Long = editor?.positionMs() ?: -1L

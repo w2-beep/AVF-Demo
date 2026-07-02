@@ -47,6 +47,39 @@ Date: 2026-07-01
 5. **接缝保留**：`ThumbnailProvider`/`ThumbnailSource` 接口保留，**CPU 位图路径降级为
    兜底**（低端机 / 引擎抽帧失败时用 Compose 画 CPU 缩略图），GPU 为主路径。
 
+## Addendum — 双缓冲锚点（消除重锚闪烁）
+
+单条 Filmstrip Band + host 平移在带内无抖动，但**重锚会闪**：host 的
+`translationX` 一帧内翻到新锚点，引擎重铺却晚一拍，两者错开期间可见缩略图被整体
+平移 `(newAnchor−oldAnchor)·pps`（见 avf ADR-0044 Addendum）。根因是锁步问题——
+引擎 `eglSwapBuffers` 与 Compose 帧是对同一屏幕的两个独立生产者。单 surface 只能
+把错开压到 ~1 帧，无法证明为零。
+
+**决策:真双缓冲——两块 Filmstrip Surface,host 拥有状态机 + 原子切换。**
+
+1. **两块 `AndroidEmbeddedExternalSurface`** 常驻同一个视口大小、Center 对齐、裁剪的
+   Box 里,各自带 `requiredWidth(filmSurfaceWidth)` + 独立 `graphicsLayer`。可见层
+   `alpha=1`,备用层 `alpha=0`;引擎把下一个锚点预渲染进备用层。
+2. **状态机(host 侧)**:`displayedAnchor` 驱动可见层
+   `translationX=(displayedAnchor−playhead)·pps`;`pendingAnchor` 驱动备用层;
+   `visibleIndex∈{0,1}`。
+   - **prepare**:`|playhead−displayedAnchor|·pps > 0.45·width` → `pendingAnchor=playhead`,
+     `setFilmstripAnchor(spare, playhead)` + 发**并集** `SetFilmstripView`;in-flight
+     期间 latest-wins(playhead 继续动就更新 pendingAnchor 重发)。
+   - **swap**:收到 `onFilmstripAnchorPresented(anchorUs==pendingAnchor)` → 一次
+     state 更新里翻 `visibleIndex`、`displayedAnchor=pendingAnchor`、清 pending →
+     **同一次 recomposition** 里 alpha 与 translationX 一起切,原子、零闪(切换瞬间
+     两带可见区间的缩略图逐像素相同)。
+   - **hard-edge 强制切**:到 `~0.9·width` 仍未 presented → 直接切备用层(宁可瞬时
+     缺图也不滑入空白)。
+   - **大跳转硬重锚**:`|playhead−displayedAnchor|·pps > ~1.0·width`(点尺子/程序
+     seek)→ 直接把当前可见 surface 重 tile 到 playhead,不走双缓冲(seek 本就离散)。
+   - **pinch 变焦**:可见带用 `graphicsLayer.scaleX=pps/anchorPps`(+修正
+     translationX)实时拉伸,松手按最终 pps 重 tile 一次(对齐剪映)。
+3. **通路**:`onFilmstripAnchorPresented(anchorUs)` 经 listener → `StudioViewModel`
+   暴露 `StateFlow<Long> filmPresentedAnchorUs` → `Timeline` collect;
+   `setFilmstripSurface`/`setFilmstripAnchor` 带 surface index。
+
 ## Considered options
 
 - **纯 Compose Canvas + CPU 位图（MediaMetadataRetriever/MediaCodec）**：最自包含，

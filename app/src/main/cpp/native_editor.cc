@@ -50,10 +50,11 @@ struct Holder {
     jmethodID       on_export_done     = nullptr;
     jmethodID       on_reverse_progress = nullptr;  // 倒放物化 (ADR-0031)
     jmethodID       on_reverse_done     = nullptr;
+    jmethodID       on_film_anchor      = nullptr;  // ADR-0044 double-buffer anchor
 
     std::mutex      win_mu;
     ANativeWindow*  preview_window   = nullptr;
-    ANativeWindow*  filmstrip_window = nullptr;  // ADR-0044 Filmstrip Surface
+    ANativeWindow*  filmstrip_window[2] = {nullptr, nullptr};  // ADR-0044 double-buffer
 
     // Keyframes staged for the NEXT addClip*, by channel (ADR-0033). The Kotlin
     // side calls stageKeyframe() zero or more times, then addClip consumes and
@@ -78,7 +79,7 @@ struct Holder {
         // the borrowed ANativeWindow before we drop our reference.
         editor.reset();
         if (preview_window) ANativeWindow_release(preview_window);
-        if (filmstrip_window) ANativeWindow_release(filmstrip_window);
+        for (auto* w : filmstrip_window) if (w) ANativeWindow_release(w);
     }
 };
 
@@ -451,6 +452,18 @@ void wire_callbacks(Holder* h) {
         if (!h->listener || !h->on_first_frame) return;
         att.env()->CallVoidMethod(h->listener, h->on_first_frame);
     });
+
+    // ADR-0044 (double-buffer anchor): a Filmstrip Band for `anchor` is on-screen.
+    // Fires on a FilmstripRenderer GL thread; EnvAttacher attaches it to the JVM.
+    e->on_filmstrip_anchor_presented([h](avf::ClockTime anchor) {
+        avf::android::EnvAttacher att;
+        if (!att.ok()) return;
+        std::lock_guard<std::mutex> lk(h->cb_mu);
+        if (!h->listener || !h->on_film_anchor) return;
+        att.env()->CallVoidMethod(
+            h->listener, h->on_film_anchor,
+            static_cast<jlong>(anchor.is_valid() ? anchor.microseconds() : 0));
+    });
 }
 
 }  // namespace
@@ -498,6 +511,7 @@ JNI_FN(void, nativeSetListener)(JNIEnv* env, jobject, jlong handle,
         h->on_error = h->on_eos = h->on_first_frame = nullptr;
         h->on_export_progress = h->on_export_done = nullptr;
         h->on_reverse_progress = h->on_reverse_done = nullptr;
+        h->on_film_anchor = nullptr;
         return;
     }
     h->listener = env->NewGlobalRef(listener);
@@ -509,9 +523,11 @@ JNI_FN(void, nativeSetListener)(JNIEnv* env, jobject, jlong handle,
     h->on_export_done     = env->GetMethodID(cls, "onExportDone",         "(ZLjava/lang/String;)V");
     h->on_reverse_progress = env->GetMethodID(cls, "onReverseProgress",   "(D)V");
     h->on_reverse_done     = env->GetMethodID(cls, "onReverseDone",       "(ZLjava/lang/String;)V");
+    h->on_film_anchor      = env->GetMethodID(cls, "onFilmstripAnchorPresented", "(J)V");
     if (!h->on_error || !h->on_eos || !h->on_first_frame ||
         !h->on_export_progress || !h->on_export_done ||
-        !h->on_reverse_progress || !h->on_reverse_done) {
+        !h->on_reverse_progress || !h->on_reverse_done ||
+        !h->on_film_anchor) {
         LOGE("listener interface mismatch — some method IDs are null");
     }
 }
@@ -598,15 +614,15 @@ JNI_FN(jboolean, nativeRebindPreviewSurface)(JNIEnv* env, jobject, jlong handle,
 // (Compose surface destroyed). set + rebind share one path — the renderer swaps
 // its EGL window on its render thread either way.
 JNI_FN(jboolean, nativeSetFilmstripSurface)(JNIEnv* env, jobject, jlong handle,
-                                            jobject surface) {
+                                            jint k, jobject surface) {
     auto* h = holder_of(handle);
-    if (!h) return JNI_FALSE;
+    if (!h || k < 0 || k >= 2) return JNI_FALSE;
 
     ANativeWindow* new_win = surface
         ? ANativeWindow_fromSurface(env, surface)
         : nullptr;
 
-    auto r = h->editor->rebind_filmstrip_surface(new_win);
+    auto r = h->editor->rebind_filmstrip_surface(k, new_win);
     if (!r) {
         LOGW("rebind_filmstrip_surface failed: %s", r.error().message().c_str());
         if (new_win) ANativeWindow_release(new_win);
@@ -616,8 +632,8 @@ JNI_FN(jboolean, nativeSetFilmstripSurface)(JNIEnv* env, jobject, jlong handle,
     ANativeWindow* old_win = nullptr;
     {
         std::lock_guard<std::mutex> lk(h->win_mu);
-        old_win = h->filmstrip_window;
-        h->filmstrip_window = new_win;
+        old_win = h->filmstrip_window[k];
+        h->filmstrip_window[k] = new_win;
     }
     if (old_win) ANativeWindow_release(old_win);
     return JNI_TRUE;
@@ -1300,14 +1316,15 @@ JNI_FN(jboolean, nativeSetFilmstripView)(JNIEnv*, jobject, jlong handle,
     return JNI_TRUE;
 }
 
-// ADR-0044: un-debounced Filmstrip render-center push (microseconds) so the strip
-// pixel-locks to the host ruler with zero seek-worker latency.
-JNI_FN(jboolean, nativeSetFilmstripCenter)(JNIEnv*, jobject, jlong handle,
-                                           jlong centerUs) {
+// ADR-0044 (double-buffer anchor): set Filmstrip Anchor (µs) for double-buffer
+// target `k` (0/1). The host renders the next anchor into the SPARE surface and
+// swaps it in flash-free once onFilmstripAnchorPresented fires.
+JNI_FN(jboolean, nativeSetFilmstripAnchor)(JNIEnv*, jobject, jlong handle,
+                                           jint k, jlong centerUs) {
     auto* h = holder_of(handle);
     if (!h) return JNI_FALSE;
-    auto r = h->editor->set_filmstrip_center(
-        avf::ClockTime::from_microseconds(centerUs));
+    auto r = h->editor->set_filmstrip_anchor(
+        static_cast<int>(k), avf::ClockTime::from_microseconds(centerUs));
     return r ? JNI_TRUE : JNI_FALSE;
 }
 

@@ -213,6 +213,13 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
                 )
             is EditorIntent.SetFilmstripAnchor -> engine.setFilmstripAnchor(intent.target, intent.centerUs)
             is EditorIntent.SetFilmstripSurface -> engine.setFilmstripSurface(intent.target, intent.surface)
+            is EditorIntent.SetFilmstripOverlayLayout ->
+                engine.setFilmstripOverlayLayout(intent.trackIds, intent.ys, intent.hs)
+            is EditorIntent.SetFilmstripTrim ->
+                engine.setFilmstripTrim(
+                    intent.clipId, intent.active, intent.startUs, intent.sourceInUs,
+                    intent.sourceOutUs, intent.stillDurationUs, intent.speed,
+                )
 
             EditorIntent.Export -> onExport()
             EditorIntent.ConsumeMessage -> _state.update { it.copy(message = null) }

@@ -499,6 +499,40 @@ class NativeEditor {
     }
 
     /**
+     * ADR-0044 addendum (Overlay Filmstrip Band): declare the overlay-lane rows the
+     * single Overlay band (k=2,3) tiles into. Parallel arrays — [trackIds][i] gets
+     * the row [ys[i], ys[i]+hs[i]) in Overlay-Surface pixels. One band covers all
+     * overlay lanes, so this never changes the surface count. The host re-pushes on
+     * vertical scroll or lane add/remove.
+     */
+    fun setFilmstripOverlayLayout(
+        trackIds: Array<String>, ys: FloatArray, hs: FloatArray
+    ): Boolean {
+        if (handle == 0L) return false
+        return nativeSetFilmstripOverlayLayout(handle, trackIds, ys, hs)
+    }
+
+    /**
+     * ADR-0044 addendum (剪映 跟手): push a live, uncommitted trim PREVIEW for [clipId]
+     * while the user drags a trim handle so the Filmstrip band FOLLOWS the finger —
+     * shrinking hides trimmed thumbnails, extending reveals the newly-exposed source.
+     * Pass the clip's live placement in microseconds; [sourceOutUs] / [stillDurationUs]
+     * < 0 mean "none" (a normal clip has no still_duration, a Freeze/Image ignores
+     * source_out). [active] = false clears the preview; the commit that ends the drag
+     * reconciles and clears it automatically, so there is no flash.
+     */
+    fun setFilmstripTrim(
+        clipId: String, active: Boolean, startUs: Long, sourceInUs: Long,
+        sourceOutUs: Long, stillDurationUs: Long, speed: Double
+    ): Boolean {
+        if (handle == 0L) return false
+        return nativeSetFilmstripTrim(
+            handle, clipId, active, startUs, sourceInUs, sourceOutUs,
+            stillDurationUs, speed
+        )
+    }
+
+    /**
      * Attach / swap / detach Filmstrip Surface [k] (ADR-0044 double-buffer) — one of
      * TWO output windows beside the preview SurfaceView, where the engine renders
      * tiled timeline thumbnails. Pass null to detach (Compose surface destroyed); a
@@ -680,6 +714,13 @@ class NativeEditor {
         handle: Long, visibleLoMs: Long, visibleHiMs: Long, pxPerSec: Double,
     ): Boolean
     private external fun nativeSetFilmstripAnchor(handle: Long, k: Int, centerUs: Long): Boolean
+    private external fun nativeSetFilmstripOverlayLayout(
+        handle: Long, trackIds: Array<String>, ys: FloatArray, hs: FloatArray
+    ): Boolean
+    private external fun nativeSetFilmstripTrim(
+        handle: Long, clipId: String, active: Boolean, startUs: Long,
+        sourceInUs: Long, sourceOutUs: Long, stillDurationUs: Long, speed: Double,
+    ): Boolean
     private external fun nativeStartExport(
         handle: Long, outputUrl: String, codec: String,
         width: Int, height: Int, fps: Int, videoBitrateBps: Int,

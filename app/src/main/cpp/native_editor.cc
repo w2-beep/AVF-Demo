@@ -54,7 +54,8 @@ struct Holder {
 
     std::mutex      win_mu;
     ANativeWindow*  preview_window   = nullptr;
-    ANativeWindow*  filmstrip_window[2] = {nullptr, nullptr};  // ADR-0044 double-buffer
+    // ADR-0044 double-buffer: {0,1} Main band A/B, {2,3} Overlay band A/B (addendum).
+    ANativeWindow*  filmstrip_window[4] = {nullptr, nullptr, nullptr, nullptr};
 
     // Keyframes staged for the NEXT addClip*, by channel (ADR-0033). The Kotlin
     // side calls stageKeyframe() zero or more times, then addClip consumes and
@@ -616,7 +617,7 @@ JNI_FN(jboolean, nativeRebindPreviewSurface)(JNIEnv* env, jobject, jlong handle,
 JNI_FN(jboolean, nativeSetFilmstripSurface)(JNIEnv* env, jobject, jlong handle,
                                             jint k, jobject surface) {
     auto* h = holder_of(handle);
-    if (!h || k < 0 || k >= 2) return JNI_FALSE;
+    if (!h || k < 0 || k >= 4) return JNI_FALSE;
 
     ANativeWindow* new_win = surface
         ? ANativeWindow_fromSurface(env, surface)
@@ -1325,6 +1326,76 @@ JNI_FN(jboolean, nativeSetFilmstripAnchor)(JNIEnv*, jobject, jlong handle,
     if (!h) return JNI_FALSE;
     auto r = h->editor->set_filmstrip_anchor(
         static_cast<int>(k), avf::ClockTime::from_microseconds(centerUs));
+    return r ? JNI_TRUE : JNI_FALSE;
+}
+
+// ADR-0044 addendum (剪映 跟手): push a live trim PREVIEW for `clipId` while the
+// host drags a handle so the Filmstrip band follows the finger. active=false (or
+// the drag's commit → reconcile) clears it. sourceOutUs/stillDurationUs < 0 mean
+// "none" (a normal clip has no still_duration; a Freeze/Image ignores source_out).
+JNI_FN(jboolean, nativeSetFilmstripTrim)(JNIEnv* env, jobject, jlong handle,
+                                         jstring jclipId, jboolean active,
+                                         jlong startUs, jlong sourceInUs,
+                                         jlong sourceOutUs, jlong stillDurationUs,
+                                         jdouble speed) {
+    auto* h = holder_of(handle);
+    if (!h) return JNI_FALSE;
+    std::string clipId;
+    if (jclipId) {
+        if (const char* c = env->GetStringUTFChars(jclipId, nullptr)) {
+            clipId = c;
+            env->ReleaseStringUTFChars(jclipId, c);
+        }
+    }
+    auto us_or_none = [](jlong v) {
+        return v >= 0 ? avf::ClockTime::from_microseconds(v) : avf::kClockTimeNone;
+    };
+    auto r = h->editor->set_filmstrip_trim(
+        clipId, active == JNI_TRUE,
+        avf::ClockTime::from_microseconds(startUs < 0 ? 0 : startUs),
+        avf::ClockTime::from_microseconds(sourceInUs < 0 ? 0 : sourceInUs),
+        us_or_none(sourceOutUs), us_or_none(stillDurationUs),
+        static_cast<double>(speed));
+    return r ? JNI_TRUE : JNI_FALSE;
+}
+
+// ADR-0044 addendum (Overlay Filmstrip Band): declare the overlay-lane rows the
+// single Overlay band (k=2,3) tiles into. Parallel arrays: trackIds[i] gets row
+// [ys[i], ys[i]+hs[i]) in Overlay-Surface pixels. One band covers all lanes.
+JNI_FN(jboolean, nativeSetFilmstripOverlayLayout)(JNIEnv* env, jobject, jlong handle,
+                                                  jobjectArray trackIds,
+                                                  jfloatArray ys, jfloatArray hs) {
+    auto* h = holder_of(handle);
+    if (!h) return JNI_FALSE;
+    std::vector<avf::Editor::FilmstripOverlayLane> lanes;
+    if (trackIds && ys && hs) {
+        const jsize n = env->GetArrayLength(trackIds);
+        const jsize ny = env->GetArrayLength(ys);
+        const jsize nh = env->GetArrayLength(hs);
+        const jsize cnt = std::min(n, std::min(ny, nh));
+        jfloat* yp = env->GetFloatArrayElements(ys, nullptr);
+        jfloat* hp = env->GetFloatArrayElements(hs, nullptr);
+        lanes.reserve(static_cast<size_t>(cnt));
+        for (jsize i = 0; i < cnt; ++i) {
+            auto js = reinterpret_cast<jstring>(env->GetObjectArrayElement(trackIds, i));
+            std::string id;
+            if (js) {
+                if (const char* c = env->GetStringUTFChars(js, nullptr)) {
+                    id = c;
+                    env->ReleaseStringUTFChars(js, c);
+                }
+                env->DeleteLocalRef(js);
+            }
+            avf::Editor::FilmstripOverlayLane ln;
+            ln.track_id = std::move(id);
+            ln.y = yp ? yp[i] : 0.0f;
+            ln.h = hp ? hp[i] : 0.0f;
+            lanes.push_back(std::move(ln));
+        }
+        if (yp) env->ReleaseFloatArrayElements(ys, yp, JNI_ABORT);
+        if (hp) env->ReleaseFloatArrayElements(hs, hp, JNI_ABORT);
+    }
+    auto r = h->editor->set_filmstrip_overlay_layout(lanes);
     return r ? JNI_TRUE : JNI_FALSE;
 }
 

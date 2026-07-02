@@ -177,6 +177,31 @@ sealed interface EditorIntent {
         val surface: android.view.Surface?,
     ) : EditorIntent
 
+    // Declare the Overlay Filmstrip Band lane rows (ADR-0044 addendum): the single
+    // Overlay band (targets 2/3) tiles each overlay track's thumbnails into its row
+    // [ys[i], ys[i]+hs[i]) (Overlay-Surface px). Parallel arrays, index-aligned by
+    // [trackIds]. Re-emitted on vertical scroll / lane add-remove.
+    data class SetFilmstripOverlayLayout(
+        val trackIds: Array<String>,
+        val ys: FloatArray,
+        val hs: FloatArray,
+    ) : EditorIntent
+
+    // Push a live, uncommitted trim PREVIEW for [clipId] while a trim handle is being
+    // dragged so the Filmstrip band FOLLOWS the finger (剪映 跟手, ADR-0044 addendum):
+    // shrinking hides trimmed thumbnails, extending reveals the newly-exposed source.
+    // Values in microseconds; [sourceOutUs]/[stillDurationUs] < 0 = none. [active] =
+    // false clears it; the commit that ends the drag reconciles and clears it too.
+    data class SetFilmstripTrim(
+        val clipId: String,
+        val active: Boolean,
+        val startUs: Long,
+        val sourceInUs: Long,
+        val sourceOutUs: Long,
+        val stillDurationUs: Long,
+        val speed: Double,
+    ) : EditorIntent
+
     // --- export / misc ---
     object Export : EditorIntent
     object ConsumeMessage : EditorIntent

@@ -7,6 +7,7 @@ import androidx.compose.animation.rememberSplineBasedDecay
 import androidx.compose.foundation.AndroidEmbeddedExternalSurface
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.calculatePan
@@ -22,6 +23,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.requiredWidth
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -316,6 +318,28 @@ fun Timeline(
             }
         }
 
+        // Overlay Filmstrip Band lane layout (ADR-0044 addendum). Push each 画中画
+        // (Overlay-kind) lane's row rect into the SURFACE-LOCAL frame: y is the lane
+        // top measured from the overlay surface's top (which the host pins under the
+        // video band and scrolls with translationY), so it is scroll-INDEPENDENT and
+        // only changes when the lane set/order does. Text lanes are skipped (no
+        // decodable source). Re-pushed when the overlay lane list changes.
+        val laneGapPx = with(density) { LaneGap.toPx() }
+        LaunchedEffect(overlayLanes, laneStepPx, textRowPx, laneGapPx) {
+            val ids = ArrayList<String>()
+            val ys = ArrayList<Float>()
+            val hs = ArrayList<Float>()
+            overlayLanes.forEachIndexed { i, tt ->
+                if (tt.kind == TrackKind.Overlay) {
+                    ids.add(tt.id)
+                    ys.add(laneGapPx + i * laneStepPx)
+                    hs.add(textRowPx)
+                }
+            }
+            onIntent(EditorIntent.SetFilmstripOverlayLayout(
+                ids.toTypedArray(), ys.toFloatArray(), hs.toFloatArray()))
+        }
+
         fun usToX(us: Long) = centerX + (us - playheadUs) * pxPerUs
 
         // Per-layer transform. Each surface maps time t to screen-x
@@ -361,6 +385,45 @@ fun Timeline(
                         .fillMaxHeight()
                         .graphicsLayer {
                             translationX = tx
+                            scaleX = sx
+                            alpha = if (shown) 1f else 0f
+                        },
+                )
+            }
+        }
+
+        // Overlay Filmstrip Band (ADR-0044 addendum): ONE double-buffered surface pair
+        // (targets 2/3) covering the WHOLE 画中画 region — the engine tiles every
+        // overlay lane into its own row (film_overlay_layout), so the surface count
+        // stays 4 regardless of lane count. It SHARES the Main band's horizontal
+        // (time) transform (dispTx/dispSx — zoom/scroll stay lockstep) but scrolls
+        // vertically on its own via translationY = -scrollY (the main track is
+        // pinned; overlay lanes scroll). Clipped to the scroll viewport so it never
+        // paints over the video band, and declared BEFORE the Canvas so the ruler /
+        // clip labels / selection composite on top.
+        val overlaySurfaceH = (LaneGap + laneStep * (nLanes + newLaneSlots))
+            .coerceAtLeast(timelineH - RulerH - VideoH)
+        Box(
+            modifier = Modifier
+                .offset { IntOffset(0, scrollTopPx.roundToInt()) }
+                .fillMaxWidth()
+                .height(timelineH - RulerH - VideoH)
+                .clipToBounds(),
+            contentAlignment = Alignment.TopCenter,
+        ) {
+            for (target in 2..3) {
+                val shown = (target - 2) == visibleIndex
+                val tx = if (shown) dispTx else pendTx
+                val sx = if (shown) dispSx else pendSx
+                FilmstripSurface(
+                    target = target,
+                    onIntent = onIntent,
+                    modifier = Modifier
+                        .requiredWidth(filmSurfaceWidth)
+                        .height(overlaySurfaceH)
+                        .graphicsLayer {
+                            translationX = tx
+                            translationY = -scrollY
                             scaleX = sx
                             alpha = if (shown) 1f else 0f
                         },
@@ -680,7 +743,12 @@ fun Timeline(
                         if (tt.kind == TrackKind.Text) {
                             drawTextClipBlock(this, clip, leftX, w, drawTop, textRowPx, state.selectedClipId == clip.id)
                         } else {
-                            drawClipBlock(this, clip, leftX, w, drawTop, textRowPx, state.selectedClipId == clip.id, thumbnails)
+                            // 画中画: the Overlay Filmstrip Band surface draws the
+                            // thumbnails (engineOwnsThumbs → no placeholder tint), so
+                            // the engine pixels show through the transparent Canvas —
+                            // EXCEPT the lifted clip, which is drawn as a tint block so
+                            // it stays visible following the finger during a move.
+                            drawClipBlock(this, clip, leftX, w, drawTop, textRowPx, state.selectedClipId == clip.id, thumbnails, engineOwnsThumbs = !isDragging)
                         }
                     }
                 }
@@ -711,55 +779,188 @@ fun Timeline(
             val baseLeft = usToX(sel.timelineStartUs)
             val baseW = sel.timelineDurationUs * pxPerUs
             val handleWpx = with(density) { HandleW.toPx() }
+            // Height matches the thumbnail band exactly (no vertical overshoot).
+            val selTop = rowTop
+            val selHdp = with(density) { rowH.toDp() }
 
-            val left = baseLeft + dragOffsetPx + trimLeftPx
+            // Trim range clamps (剪映: a handle stops at the material's edge). A video
+            // clip cannot extend past its SOURCE — pulling `out` beyond sourceDuration
+            // (or `in` below 0) only tiles the last cached frame → junk thumbnails
+            // "冒出来". So bound BOTH handles to the available source headroom (and the
+            // timeline origin), matching what the commit (applyTrim) will actually
+            // keep. Stills (image/text/freeze) have no source → free to stretch, capped
+            // only by the timeline origin and a minimum duration. All ranges are in
+            // TIMELINE px (the space trimLeftPx/trimRightPx accumulate in). Because the
+            // frame, both handles AND the live preview all read the clamped
+            // accumulators, they stop together at the edge.
+            val trimSpeed = if (sel.speed > 0f) sel.speed.toDouble() else 1.0
+            val minClipUs = 100_000L
+            val maxShrinkPx = ((sel.timelineDurationUs - minClipUs).coerceAtLeast(0L))
+                .toFloat() * pxPerUs
+            val rightExtendPx = if (sel.isStill || sel.sourceDurationUs <= 0) Float.MAX_VALUE
+                else (((sel.sourceDurationUs - sel.effectiveSourceOutUs).coerceAtLeast(0L))
+                    .toDouble() / trimSpeed).toFloat() * pxPerUs
+            val leftExtendBySrcPx = if (sel.isStill) Float.MAX_VALUE
+                else (sel.sourceInUs.toDouble() / trimSpeed).toFloat() * pxPerUs
+            val leftExtendPx = minOf(leftExtendBySrcPx, sel.timelineStartUs.toFloat() * pxPerUs)
+
+            // 剪映-style selection: ONE live frame. The white border AND both handles
+            // are positioned from the SAME live geometry (base + trim offsets), so
+            // dragging a handle extends the whole frame with it (the 伸缩 animation)
+            // instead of nudging a detached handle while a static Canvas border stays
+            // put. `dragOffsetPx` is 0 here (handles are hidden during a move drag).
+            val left = baseLeft + dragOffsetPx + trimLeftPx        // thumbnail (clip) left
             val width = (baseW + trimRightPx - trimLeftPx).coerceAtLeast(handleWpx)
 
-            // Clip move is handled by the single timeline gesture arbiter above
-            // (press-hold the selected clip, then drag), so there is NO overlapping
-            // move-body Box here — that overlap was what made scrubbing flaky.
-            // Only the small edge trim handles remain as their own gesture regions.
+            // Handles flank the thumbnails on the OUTSIDE, so the FULL strip stays
+            // exposed (exposed length ≈ thumbnail length, not clip − 2 handles). Each
+            // bar overlaps a couple px INWARD (sealPx) to cover the tiny transparent
+            // gap the engine leaves at a clip edge (kClipSeamHalfPx inset) — otherwise
+            // a dark seam shows between the strip and the white bar.
+            val sealPx = with(density) { 2.dp.toPx() }
+            val selLeft = left - handleWpx + sealPx                // = left handle's outer edge
+            val selWidth = width + 2f * (handleWpx - sealPx)       // spans both outer handle edges
 
-            // Left trim handle.
+            // Keep the corner radius SMALL: a big radius eats the straight part of the
+            // handle bar, so the clip's top/bottom corners poke out past the rounding
+            // and the frame no longer wraps the whole thumbnail (剪映 uses a subtle
+            // radius). ~2dp gives a crisp near-square frame that fully covers the edge.
+            val cornerR = 2.dp
+            val frameShape = RoundedCornerShape(cornerR)
+            // Left/right handle bars round only their OUTER corners.
+            val leftHandleShape = RoundedCornerShape(topStart = cornerR, bottomStart = cornerR)
+            val rightHandleShape = RoundedCornerShape(topEnd = cornerR, bottomEnd = cornerR)
+
+            // White frame border spanning the whole selection (left handle → strip →
+            // right handle). Top/bottom read as thin white lines over the strip; the
+            // left/right vertical sides sit under the opaque handle bars.
             Box(
                 Modifier
-                    .offset { IntOffset((left - handleWpx).roundToInt(), rowTop.roundToInt()) }
-                    .size(with(density) { HandleW }, with(density) { rowH.toDp() })
-                    .clip(RoundedCornerShape(4.dp))
-                    .background(StudioColors.Accent)
+                    .offset { IntOffset(selLeft.roundToInt(), selTop.roundToInt()) }
+                    .size(with(density) { selWidth.toDp() }, selHdp)
+                    .border(2.dp, StudioColors.SelectionBorder, frameShape),
+            )
+
+            // Left trim handle — OUTSIDE the strip's left edge, overlapping sealPx in.
+            Box(
+                Modifier
+                    .offset { IntOffset(selLeft.roundToInt(), selTop.roundToInt()) }
+                    .size(HandleW, selHdp)
+                    .clip(leftHandleShape)
+                    .background(StudioColors.SelectionBorder)
                     .pointerInput(sel.id, pps) {
                         detectDragGestures(
                             onDragEnd = {
                                 commitLeftTrim(sel, trimLeftPx, pxPerUs, onIntent)
                                 trimLeftPx = 0f
                             },
-                            onDrag = { change, drag -> change.consume(); trimLeftPx += drag.x },
+                            onDrag = { change, drag ->
+                                change.consume()
+                                // Clamp to source headroom (extend left) / min duration
+                                // (shrink) so the handle can't pull in frames that don't
+                                // exist ("冒出来"). Push EVERY frame (no throttle): the
+                                // engine coalesces via film_seq_ (fill thread reads the
+                                // LATEST snapshot), so per-frame pushes don't pile up.
+                                trimLeftPx = (trimLeftPx + drag.x).coerceIn(-leftExtendPx, maxShrinkPx)
+                                onIntent(filmTrimPreview(sel, trimLeftPx, pxPerUs, left = true))
+                            },
                         )
                     },
-            )
+                contentAlignment = Alignment.Center,
+            ) { TrimGrip() }
 
-            // Right trim handle.
+            // Right trim handle — OUTSIDE the strip's right edge, overlapping sealPx in.
             Box(
                 Modifier
-                    .offset { IntOffset((left + width).roundToInt(), rowTop.roundToInt()) }
-                    .size(with(density) { HandleW }, with(density) { rowH.toDp() })
-                    .clip(RoundedCornerShape(4.dp))
-                    .background(StudioColors.Accent)
+                    .offset { IntOffset((left + width - sealPx).roundToInt(), selTop.roundToInt()) }
+                    .size(HandleW, selHdp)
+                    .clip(rightHandleShape)
+                    .background(StudioColors.SelectionBorder)
                     .pointerInput(sel.id, pps) {
                         detectDragGestures(
                             onDragEnd = {
                                 commitRightTrim(sel, trimRightPx, pxPerUs, onIntent)
                                 trimRightPx = 0f
                             },
-                            onDrag = { change, drag -> change.consume(); trimRightPx += drag.x },
+                            onDrag = { change, drag ->
+                                change.consume()
+                                // Clamp to source headroom (extend right) / min duration
+                                // (shrink) — see left handle. rightExtendPx = 0 for a clip
+                                // already at its source end → the handle simply won't move
+                                // outward, exactly like 剪映.
+                                trimRightPx = (trimRightPx + drag.x).coerceIn(-maxShrinkPx, rightExtendPx)
+                                onIntent(filmTrimPreview(sel, trimRightPx, pxPerUs, left = false))
+                            },
                         )
                     },
-            )
+                contentAlignment = Alignment.Center,
+            ) { TrimGrip() }
         }
     }
 }
 
 // --- gesture commit helpers ------------------------------------------------
+
+/**
+ * Build the live trim PREVIEW (剪映 跟手) matching the on-screen selection frame,
+ * which pins the NON-dragged edge (`left = base + trimLeftPx`, `width = base +
+ * trimRightPx − trimLeftPx`). Feeding the engine the SAME geometry makes the
+ * Filmstrip band follow the handle in lock-step; the drag's commit (reconcile)
+ * then clears the preview and reflows to the repacked result. Microseconds;
+ * sourceOut/stillDuration = −1 means "none". Mirrors commit{Left,Right}Trim's
+ * source math but keeps the visible edge pinned instead of repacking.
+ */
+private fun filmTrimPreview(
+    clip: EditClip, dxPx: Float, pxPerUs: Float, left: Boolean,
+): EditorIntent.SetFilmstripTrim {
+    val dxUs = (dxPx / pxPerUs).toLong()
+    val speed = if (clip.speed > 0f) clip.speed.toDouble() else 1.0
+    return if (clip.isStill) {
+        // A still tiles ONE image over its span; only the span edge needs to move.
+        if (left) {
+            val newDur = (clip.stillDurationUs - dxUs).coerceAtLeast(100_000L)
+            EditorIntent.SetFilmstripTrim(
+                clipId = clip.id, active = true,
+                startUs = (clip.timelineStartUs + dxUs).coerceAtLeast(0L),
+                sourceInUs = clip.sourceInUs, sourceOutUs = -1L,
+                stillDurationUs = newDur, speed = speed,
+            )
+        } else {
+            EditorIntent.SetFilmstripTrim(
+                clipId = clip.id, active = true,
+                startUs = clip.timelineStartUs,
+                sourceInUs = clip.sourceInUs, sourceOutUs = -1L,
+                stillDurationUs = (clip.stillDurationUs + dxUs).coerceAtLeast(100_000L),
+                speed = speed,
+            )
+        }
+    } else if (left) {
+        // Pin the right edge: start + in move together so timeline_end stays put.
+        val newIn = (clip.sourceInUs + (dxUs * speed).toLong()).coerceAtLeast(0L)
+        val newStart = (clip.timelineStartUs + dxUs).coerceAtLeast(0L)
+        AvfLog.info(FILM_TAG, "trimPrev L dxPx=$dxPx dxUs=$dxUs " +
+            "start=${clip.timelineStartUs}->$newStart in=${clip.sourceInUs}->$newIn " +
+            "out=${clip.effectiveSourceOutUs} end~=${newStart + ((clip.effectiveSourceOutUs - newIn) / speed).toLong()}")
+        EditorIntent.SetFilmstripTrim(
+            clipId = clip.id, active = true,
+            startUs = newStart, sourceInUs = newIn,
+            sourceOutUs = clip.effectiveSourceOutUs, stillDurationUs = -1L, speed = speed,
+        )
+    } else {
+        // Pin the left edge: only the out-point (right edge) moves.
+        val newOut = (clip.effectiveSourceOutUs + (dxUs * speed).toLong())
+            .coerceAtLeast(clip.sourceInUs + 100_000L)
+        AvfLog.info(FILM_TAG, "trimPrev R dxPx=$dxPx dxUs=$dxUs " +
+            "in=${clip.sourceInUs} out=${clip.effectiveSourceOutUs}->$newOut " +
+            "start=${clip.timelineStartUs} end~=${clip.timelineStartUs + ((newOut - clip.sourceInUs) / speed).toLong()} " +
+            "oldEnd=${clip.timelineEndUs}")
+        EditorIntent.SetFilmstripTrim(
+            clipId = clip.id, active = true,
+            startUs = clip.timelineStartUs, sourceInUs = clip.sourceInUs,
+            sourceOutUs = newOut, stillDurationUs = -1L, speed = speed,
+        )
+    }
+}
 
 private fun commitLeftTrim(clip: EditClip, dxPx: Float, pxPerUs: Float, onIntent: (EditorIntent) -> Unit) {
     val dxTimelineUs = (dxPx / pxPerUs).toLong()
@@ -903,7 +1104,9 @@ private fun drawClipBlock(
     if (clip.speed != 1f) {
         drawRoundRectCompat(Color(0xCC000000), leftX + 6f, top + heightPx - 22f, 52f, 16f, 4f)
     }
-    if (selected) drawSelection(scope, leftX, top, widthPx, heightPx)
+    // NB: the selection frame is NOT drawn here. It is a live composable overlay
+    // (frame border + trim handles) so a trim drag extends the WHOLE frame with
+    // the handle instead of leaving a detached, static Canvas border behind.
 }
 
 private fun drawTextClipBlock(
@@ -912,7 +1115,7 @@ private fun drawTextClipBlock(
 ) = with(scope) {
     if (leftX + widthPx < 0f || leftX > size.width) return@with
     drawRoundRectCompat(StudioColors.TrackText, leftX, top, widthPx, heightPx, 6f)
-    if (selected) drawSelection(scope, leftX, top, widthPx, heightPx)
+    // Selection frame is a live composable overlay (see the trim-handle block).
 }
 
 private fun drawKeyframeDiamond(scope: DrawScope, cx: Float, cy: Float, filled: Boolean) = with(scope) {
@@ -931,8 +1134,18 @@ private fun drawKeyframeDiamond(scope: DrawScope, cx: Float, cy: Float, filled: 
     }
 }
 
-private fun drawSelection(scope: DrawScope, leftX: Float, top: Float, widthPx: Float, heightPx: Float) = with(scope) {
-    drawRoundRectCompat(StudioColors.SelectionBorder, leftX, top, widthPx, heightPx, 8f, fill = false, stroke = 3f)
+// The light-grey vertical pill inside each white trim handle (剪映 grip). Height
+// tracks the handle so it scales between the tall video band and the shorter
+// overlay/text lanes.
+@Composable
+private fun TrimGrip() {
+    Box(
+        Modifier
+            .fillMaxHeight(0.42f)
+            .width(3.dp)
+            .clip(RoundedCornerShape(2.dp))
+            .background(Color(0xFFB8BCC2)),
+    )
 }
 
 private fun DrawScope.drawRoundRectCompat(

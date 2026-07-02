@@ -80,6 +80,37 @@ Date: 2026-07-01
    暴露 `StateFlow<Long> filmPresentedAnchorUs` → `Timeline` collect;
    `setFilmstripSurface`/`setFilmstripAnchor` 带 surface index。
 
+## Addendum — Overlay Filmstrip Band（画中画缩略图：整区一块双缓冲，不按车道拆）
+
+延续上一节的双缓冲锚点。画中画（ADR-0006）的缩略图要落在 **Overlay 车道**上，而不是主轨
+那块带里。图片/定格已由引擎在主轨带内解决（图片走填充线程 ImagePass，见 avf ADR-0044 增补；
+定格早已可用），host 侧无需特殊处理；本节只定 overlay。
+
+**否决 per-lane：** 每条 overlay 车道各配一对双缓冲 surface = `2×车道数` 块，加主轨 2 块，
+共 8 块（`MAX_OVERLAY_LANES=3`）。`AndroidEmbeddedExternalSurface` 是 TextureView 级，每块
+带自己的 BufferQueue + HWUI 合成层 + EGL context；数量随车道数线性增长、双缓冲状态机也要 ×N
+——撞 TextureView/context 预算，且不可扩展。
+
+**决策：整个 overlay 区用一对双缓冲 surface（2 块），引擎按 `(x=时间, y=车道行)` 把所有
+overlay clip 的缩略图铺进同一块。** 总 Filmstrip surface 恒为 **4**（主 A/B + overlay A/B），
+与车道数无关。
+
+1. **横向同步靠共享变换，不靠合并 surface。** 主轨带和 overlay 带吃**同一套** `px_per_sec`
+   + 锚点逻辑；pinch 时两块套同一个 `graphicsLayer.scaleX/translationX`，整个手势里位置永远
+   对齐。松手各自按最终 pps 重铺；晚到的那块只是清晰度晚一两帧，位置不会错开（与主轨
+   zoom-settle 同理）。
+2. **纵向各自独立。** 主轨钉死、只吃横向变换；overlay 车道要垂直滚（`laneScrollPx`），所以
+   overlay 带额外自己吃一个 `translationY`，零重铺。正因为纵向行为相反（一个钉死、一个滚），
+   两者才拆成两块 surface，而不是合成一块高 surface——一块 surface 没法只平移下半部分，垂直
+   fling 会被迫每帧重铺。
+3. **车道布局上报。** overlay 带需要知道每个 overlay 车道的 `y/行高`（host owns 车道排布），
+   沿用 avf ADR-0044 §3 / 本 ADR §3 的「clip 自带 `y/h`」通路，范围限定 overlay 带。文字 clip
+   不进列表（无 Filmstrip）。
+4. **索引扩一维。** `setFilmstripSurface(k,…)` / `setFilmstripAnchor(k,…)` 从 `k∈{0,1}`
+   （一条带的两个 buffer）扩成「带 × buffer」：主带 `{0,1}`、overlay 带 `{2,3}`；双缓冲状态机
+   （`displayedAnchor/pendingAnchor/visibleIndex` + presented 回调）也复制一套给 overlay 带，
+   两套共享同一个横向 `translationX`/`pps`，overlay 那套再叠自己的 `translationY`。
+
 ## Considered options
 
 - **纯 Compose Canvas + CPU 位图（MediaMetadataRetriever/MediaCodec）**：最自包含，

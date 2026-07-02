@@ -35,8 +35,9 @@ class TimelineEngine {
     // preview SurfaceView, which is what triggers the first rebuild). We remember
     // the last handle here and (re)apply it after every [rebuild] prepare, since a
     // rebuild mints a fresh editor/Compositor/FilmstripRenderer. null = detached.
-    // TWO surfaces for the double-buffer anchor (ADR-0044): index 0/1.
-    private val filmSurface = arrayOfNulls<Surface>(2)
+    // Filmstrip Surfaces for the double-buffer anchor (ADR-0044): {0,1} = Main band
+    // A/B, {2,3} = Overlay band A/B (ADR-0044 addendum). FOUR total, per-region.
+    private val filmSurface = arrayOfNulls<Surface>(4)
     // Stash the last Filmstrip anchors + view/zoom for the SAME reason as
     // [filmSurface]: the host sets the initial anchor + view right after import,
     // which RACES the first [rebuild] — if the editor doesn't exist yet the
@@ -44,10 +45,16 @@ class TimelineEngine {
     // user happens to re-trigger it (pan/scrub). A warm [reconcile] also mints a
     // fresh Compositor whose filmstrip state resets to zero. We replay both here
     // after every rebuild/reconcile so thumbnails appear from t=0 on import.
-    private val filmAnchorUs = longArrayOf(-1L, -1L)   // per-target, -1 = unset
+    private val filmAnchorUs = longArrayOf(-1L, -1L, -1L, -1L)   // per-target, -1 = unset
     private var filmViewLoMs = -1L
     private var filmViewHiMs = -1L
     private var filmViewPps = 0.0
+    // Overlay Filmstrip Band lane layout (ADR-0044 addendum), stashed for the same
+    // replay reason as the anchors/view: a warm reconcile mints a fresh Compositor
+    // whose overlay layout resets, so we re-push it after every rebuild/reconcile.
+    private var filmOverlayIds: Array<String> = emptyArray()
+    private var filmOverlayY: FloatArray = FloatArray(0)
+    private var filmOverlayH: FloatArray = FloatArray(0)
     // The exact Surface the live [editor] was bound to (in [rebuild] via
     // setPreviewSurface). A warm [reconcile] keeps the editor's EGL/surface, so
     // if the preview SurfaceView was destroyed + recreated (e.g. the media
@@ -391,8 +398,46 @@ class TimelineEngine {
         if (k < 0 || k >= filmAnchorUs.size) return false
         val c = centerUs.coerceAtLeast(0L)
         filmAnchorUs[k] = c
-        return editor?.setFilmstripAnchor(k, c) ?: false
+        var ok = editor?.setFilmstripAnchor(k, c) ?: false
+        // The Overlay band shares the Main band's horizontal (time) transform
+        // (ADR-0044 addendum): the host drives ONE anchor per double-buffer slot,
+        // so mirror a Main-band anchor (k∈{0,1}) onto the matching Overlay buffer
+        // (k+2). Both bands then re-tile + present around the same anchor and the
+        // host's single swap flips them together.
+        if (k in 0..1) {
+            filmAnchorUs[k + 2] = c
+            ok = (editor?.setFilmstripAnchor(k + 2, c) ?: false) || ok
+        }
+        return ok
     }
+
+    /**
+     * ADR-0044 addendum (Overlay Filmstrip Band): declare the overlay-lane rows the
+     * single Overlay band (surfaces 2/3) tiles into — [ids][i] gets the row
+     * [ys[i], ys[i]+hs[i]) in Overlay-Surface pixels. Stashed for replay across a
+     * warm reconcile (which resets the Compositor's layout).
+     */
+    @Synchronized
+    fun setFilmstripOverlayLayout(ids: Array<String>, ys: FloatArray, hs: FloatArray): Boolean {
+        filmOverlayIds = ids
+        filmOverlayY = ys
+        filmOverlayH = hs
+        return editor?.setFilmstripOverlayLayout(ids, ys, hs) ?: false
+    }
+
+    /**
+     * ADR-0044 addendum (剪映 跟手): push a live trim PREVIEW for [clipId] while the
+     * user drags a trim handle so the Filmstrip band follows the finger. Not stashed
+     * for replay — a preview is only meaningful against the LIVE clip set, and the
+     * drag's commit (reconcile) clears it. [sourceOutUs]/[stillDurationUs] < 0 = none.
+     */
+    @Synchronized
+    fun setFilmstripTrim(
+        clipId: String, active: Boolean, startUs: Long, sourceInUs: Long,
+        sourceOutUs: Long, stillDurationUs: Long, speed: Double,
+    ): Boolean = editor?.setFilmstripTrim(
+        clipId, active, startUs, sourceInUs, sourceOutUs, stillDurationUs, speed
+    ) ?: false
 
     /**
      * Replay the stashed Filmstrip surfaces + anchors + view onto a freshly-minted
@@ -406,6 +451,9 @@ class TimelineEngine {
     private fun replayFilmstripState(e: NativeEditor) {
         for (k in filmSurface.indices) filmSurface[k]?.let { e.setFilmstripSurface(k, it) }
         for (k in filmAnchorUs.indices) if (filmAnchorUs[k] >= 0L) e.setFilmstripAnchor(k, filmAnchorUs[k])
+        if (filmOverlayIds.isNotEmpty()) {
+            e.setFilmstripOverlayLayout(filmOverlayIds, filmOverlayY, filmOverlayH)
+        }
         if (filmViewHiMs > filmViewLoMs && filmViewPps > 0.0) {
             e.setFilmstripView(filmViewLoMs, filmViewHiMs, filmViewPps)
         }

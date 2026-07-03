@@ -15,6 +15,7 @@ import com.example.audio_video_framework_demo.studio.model.ProjectEdit
 import com.example.audio_video_framework_demo.studio.model.TrackKind
 import com.example.audio_video_framework_demo.studio.model.apply
 import com.example.audio_video_framework_demo.studio.model.mapClip
+import com.example.audio_video_framework_demo.studio.ui.StudioTools
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.BufferOverflow
@@ -203,6 +204,9 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
             is EditorIntent.SetOpacitySelected -> onSetOpacity(intent.opacity)
 
             is EditorIntent.Select -> onSelect(intent.clipId)
+            is EditorIntent.SelectBoundary -> onSelectBoundary(intent.afterClipId)
+            is EditorIntent.SetTransitionSelected -> onSetTransition(intent.name, intent.durationUs)
+            is EditorIntent.ApplyTransitionToAll -> onApplyTransitionToAll(intent.name, intent.durationUs)
             is EditorIntent.SelectTool -> _state.update { it.copy(activeTool = intent.toolId) }
             is EditorIntent.SetZoom -> _state.update { it.copy(pxPerSecond = intent.pxPerSecond.coerceIn(MIN_PPS, MAX_PPS)) }
             is EditorIntent.SetFilmstripView ->
@@ -780,7 +784,9 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
     // --- canvas direct manipulation (ADR-0003) ---------------------------
 
     private fun onSelect(clipId: String?) {
-        _state.update { it.copy(selectedClipId = clipId) }
+        // A clip selection and a Transition Boundary selection are mutually
+        // exclusive (剪映: the bottom bar shows one context at a time).
+        _state.update { it.copy(selectedClipId = clipId, selectedBoundaryId = null) }
         // 剪映: selecting a clip whose span doesn't cover the playhead seeks into
         // it, so the canvas selection box is always over a visible picture.
         val clip = clipId?.let { _state.value.project.findClip(it) } ?: return
@@ -817,6 +823,42 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
     private fun onTransformLive(scale: Float, tx: Float, ty: Float, rot: Float) {
         val id = _state.value.selectedClipId ?: return
         engine.setClipTransform(id, scale, tx, ty, rot)
+    }
+
+    // --- transitions (剪映 转场, avf ADR-0029/0030) -----------------------
+
+    private fun onSelectBoundary(afterClipId: String?) {
+        _state.update {
+            it.copy(
+                selectedBoundaryId = afterClipId,
+                selectedClipId = null,
+                // Open the 转场 panel on select; leave the bar as-is on deselect.
+                activeTool = if (afterClipId != null) StudioTools.TRANSITION else it.activeTool,
+            )
+        }
+    }
+
+    private fun onSetTransition(name: String?, durationUs: Long) {
+        val boundary = _state.value.selectedBoundaryId ?: return
+        val trackId = EditProject.MAIN_VIDEO_TRACK
+        val edit = if (name == null) {
+            ProjectEdit.RemoveTransition(trackId, boundary)
+        } else {
+            ProjectEdit.AddTransition(trackId, boundary, name, durationUs)
+        }
+        commit(_state.value.project.apply(edit))
+    }
+
+    private fun onApplyTransitionToAll(name: String, durationUs: Long) {
+        val track = _state.value.project.mainVideoTrack ?: return
+        val clips = track.sortedClips
+        if (clips.size < 2) return
+        // Every internal boundary = each clip except the last; fold into one undo.
+        var p = _state.value.project
+        for (i in 0 until clips.size - 1) {
+            p = p.apply(ProjectEdit.AddTransition(track.id, clips[i].id, name, durationUs))
+        }
+        commit(p)
     }
 
     private fun onTransformCommit(scale: Float, tx: Float, ty: Float, rot: Float) {
@@ -933,6 +975,8 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
                 canUndo = undoStack.isNotEmpty(),
                 canRedo = redoStack.isNotEmpty(),
                 selectedClipId = it.selectedClipId?.takeIf { id -> p.findClip(id) != null },
+                // Drop a Transition Boundary selection whose outgoing clip is gone.
+                selectedBoundaryId = it.selectedBoundaryId?.takeIf { id -> p.findClip(id) != null },
                 playheadUs = it.playheadUs.coerceIn(0L, p.durationUs.coerceAtLeast(0L)),
             )
         }

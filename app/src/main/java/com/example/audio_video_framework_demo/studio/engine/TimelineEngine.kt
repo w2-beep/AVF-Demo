@@ -228,8 +228,19 @@ class TimelineEngine {
             }
         }
         for (track in ordered) {
-            for (clip in track.sortedClips) {
+            val sorted = track.sortedClips
+            for (clip in sorted) {
                 if (!addClip(e, track.id, clip)) return false
+            }
+            // Boundary Transitions (剪映 转场, avf ADR-0029/0030): replay each after
+            // its track's clips, resolving the outgoing clip id to native's
+            // after_clip_index (position in timeline order). The model keeps the set
+            // legal (TransitionMath), so add_transition won't be rejected here; a
+            // stale id (clip gone) is skipped defensively. Native takes ms.
+            for (tx in track.transitions) {
+                val idx = sorted.indexOfFirst { it.id == tx.afterClipId }
+                if (idx < 0) continue
+                if (!e.addTransition(track.id, idx, tx.durationUs / 1000L, tx.name)) return false
             }
         }
         return true

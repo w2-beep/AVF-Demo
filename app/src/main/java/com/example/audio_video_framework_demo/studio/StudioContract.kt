@@ -26,6 +26,10 @@ data class ImportSource(
 data class StudioUiState(
     val project: EditProject = EditProject(),
     val selectedClipId: String? = null,
+    /** Selected main-track Transition Boundary (剪映 转场): the boundary AFTER this
+     *  outgoing clip id. Drives the 转场 panel; mutually exclusive with a clip
+     *  selection. null = no boundary selected. */
+    val selectedBoundaryId: String? = null,
     val playheadUs: Long = 0L,
     val durationUs: Long = 0L,
     val isPlaying: Boolean = false,
@@ -47,6 +51,10 @@ data class StudioUiState(
     val message: String? = null,
 ) {
     val selectedClip get() = selectedClipId?.let { project.findClip(it) }
+    /** The Transition currently on the selected boundary, if any (else the panel
+     *  shows 无 / lets the user add one). */
+    val selectedBoundaryTransition
+        get() = selectedBoundaryId?.let { project.mainVideoTrack?.transitionAfter(it) }
     val hasContent: Boolean get() = !project.isEmpty
 }
 
@@ -146,6 +154,16 @@ sealed interface EditorIntent {
     /** Opacity slider commit. With Keyframes → writes/updates the playhead
      *  Keyframe's opacity; without → sets the clip's static opacity. */
     data class SetOpacitySelected(val opacity: Float) : EditorIntent
+
+    // --- transitions (剪映 转场, avf ADR-0029/0030) ---
+    /** Select the main-track Transition Boundary AFTER [afterClipId] (null clears);
+     *  opens the 转场 panel and clears any clip selection. */
+    data class SelectBoundary(val afterClipId: String?) : EditorIntent
+    /** Set/replace ([name] != null) or remove ([name] == null → 无) the Transition
+     *  on the currently selected boundary. One tap = one undo + warm reconcile. */
+    data class SetTransitionSelected(val name: String?, val durationUs: Long) : EditorIntent
+    /** Apply one Transition to EVERY main-track internal boundary (剪映 应用到全部). */
+    data class ApplyTransitionToAll(val name: String, val durationUs: Long) : EditorIntent
 
     // --- selection / ui-only ---
     data class Select(val clipId: String?) : EditorIntent

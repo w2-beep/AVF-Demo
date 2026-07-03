@@ -49,11 +49,36 @@ clamp）。
 
 ## Consequences
 
-- 引擎零改动：`TimelineEngine.addAll` 每轨加完 clips 后按 `track.transitions` 重放
-  `addTransition`（µs→ms）。`clearClips()` 已连转场一起清，暖 reconcile 每次重放即可。
+- `TimelineEngine.addAll` 每轨加完 clips 后按 `track.transitions` 重放 `addTransition`
+  （µs→ms）；`clearClips()` 已连转场一起清，暖 reconcile 每次重放。
+- **引擎 1 处修正（`editor.cc`）。** 暖 reconcile 的 decoder-reuse **in-place 快路径**只
+  re-parameterise clip，**从不 `set_transitions`**；而转场增删不动 clip 集，会命中 in-place
+  → 新转场永不出现、删除永不生效（首版就是这个 bug：日志里只有
+  `reconcile: in-place reused decoders`，全程无 `set_transitions`）。修法：`setup_compositor`
+  快照 `live_transitions_`，`reconcile()` 用 `transitions_unchanged()` 比对 desired，有差异
+  就跳过 in-place、落到 **warm rebuild**（重建 Compositor 应用新转场，保留 preview
+  graph/EGL/surface，无黑屏闪烁）。转场校验在 `build_timeline_inputs` 已先行，非法直接回退。
 - `StudioUiState` 增 `selectedBoundaryId`（与 `selectedClipId` 互斥）+ 派生
   `selectedBoundaryTransition`。
 - host 单测覆盖 clamp / 孤儿丢弃 / 结构收敛（`TransitionMathTest` + `ProjectEditTest`）。
+
+## 转场时长热路径（剪映 跟手，latency-and-hot-update 规则）
+
+时长滑杆按「实时拖动铁律」做成 **live(无 undo 热推) + commit(一个 undo)**，对标
+`SetTextStyleLive/Commit` + `setClipTransform`：
+
+- **合成器逐帧读 `transitions`**（`compositor.cc::synthesise_plan`）算混合进度，改时长
+  不动 clip、不动边界冻结帧，故可就地热更新。新增 `Compositor::set_transition_duration`
+  （worker 线程改 `transitions[i].duration`）+ `Editor::set_transition_duration`（host 更新
+  authored + `live_transitions_` 快照，入队 `tl_pending_tx_dur`，worker 在 loop 顶 drain 后
+  套到合成器 + 重合成）——**零 reconcile、零 rebuild、零 re-prewarm**。
+- JNI `nativeSetTransitionDuration` → `NativeEditor.setTransitionDuration` →
+  `TimelineEngine.setTransitionDuration`。
+- ViewModel `SetTransitionDurationLive`（拖动：`setProject` 无 undo + 推热 setter，拿不到
+  则 `scheduleLiveReconcile` 兜底）/ `SetTransitionDurationCommit`（松手：折叠一个 undo
+  base→final + `previewTransition` 播一遍，对齐剪映"拖完松手才播"）。
+- `live_transitions_` 同步更新后与 authored 一致，故后续无关 reconcile 仍走 in-place 快
+  路径、不误触 warm rebuild。
 
 ## v1 限制（记录在案）
 

@@ -415,6 +415,25 @@ class NativeEditor {
         return nativeAddTransition(handle, trackId, afterClipIndex, name, durationMs)
     }
 
+    /**
+     * Live-set one Boundary Transition's window width by identity WITHOUT a
+     * reconcile/rebuild (剪映 转场时长 热路径; sibling of [setClipTransform]). Stream
+     * this per slider-move so the transition tracks the finger — the engine
+     * mutates just that transition's duration on the running Compositor and
+     * re-composites (no decoder touch, no re-prewarm). [trackId] + [afterClipIndex]
+     * identify the boundary exactly as [addTransition]. The host reconciles only
+     * on commit (to collapse one undo). Returns false if not prepared or no live
+     * transition matches (caller falls back to a warm reconcile).
+     */
+    fun setTransitionDuration(
+        trackId: String,
+        afterClipIndex: Int,
+        durationMs: Long,
+    ): Boolean {
+        check(handle != 0L) { "editor already released" }
+        return nativeSetTransitionDuration(handle, trackId, afterClipIndex, durationMs)
+    }
+
     // --- Unified timeline API (ADR-0004) ----------------------------------
     // prepare() builds the lean preview graph + timeline worker and presents
     // the first frame at the clip's start (paused). seek() drives that worker
@@ -692,6 +711,9 @@ class NativeEditor {
     private external fun nativeAddEffectSpan(
         handle: Long, trackId: String, effect: EffectInstance,
         startMs: Long, endMs: Long, targetTrackId: String,
+    ): Boolean
+    private external fun nativeSetTransitionDuration(
+        handle: Long, trackId: String, afterClipIndex: Int, durationMs: Long,
     ): Boolean
     private external fun nativeAddTransition(
         handle: Long, trackId: String, afterClipIndex: Int,

@@ -65,6 +65,10 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
     // snapshotted on the first SetTextStyleLive, drained by SetTextStyleCommit so
     // a whole slider drag collapses into ONE undo entry. Null = no open gesture.
     private var styleSessionBase: EditProject? = null
+    // Undo base for an in-flight 转场时长 drag (剪映 live_one_undo): snapshotted on the
+    // first SetTransitionDurationLive, drained by SetTransitionDurationCommit so a
+    // whole slider drag collapses into ONE undo entry. Null = no open gesture.
+    private var transitionSessionBase: EditProject? = null
     // Coalescing live restyle reconcile (剪映 实时响应): a debounce only fires after
     // the finger STOPS, so a continuous drag would show nothing until release. This
     // reconciles back-to-back while the value keeps changing, landing on the latest.
@@ -207,6 +211,8 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
             is EditorIntent.SelectBoundary -> onSelectBoundary(intent.afterClipId)
             is EditorIntent.SetTransitionSelected -> onSetTransition(intent.name, intent.durationUs)
             is EditorIntent.ApplyTransitionToAll -> onApplyTransitionToAll(intent.name, intent.durationUs)
+            is EditorIntent.SetTransitionDurationLive -> onSetTransitionDurationLive(intent.durationUs)
+            is EditorIntent.SetTransitionDurationCommit -> onSetTransitionDurationCommit(intent.durationUs)
             is EditorIntent.SelectTool -> _state.update { it.copy(activeTool = intent.toolId) }
             is EditorIntent.SetZoom -> _state.update { it.copy(pxPerSecond = intent.pxPerSecond.coerceIn(MIN_PPS, MAX_PPS)) }
             is EditorIntent.SetFilmstripView ->
@@ -616,7 +622,12 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
      *  a little off the exact target (sparse keyframes). */
     private suspend fun awaitSeekSettled(targetUs: Long) {
         val tolUs = 120_000L
-        val deadline = SystemClock.uptimeMillis() + 700L
+        // Budget must cover a cold paused seek+decode (keyframe → target) right
+        // after a warm rebuild, else the deadline fires and the caller's play()
+        // resumes from the STALE pre-seek position — past the transition window,
+        // so the blend animation is skipped. 700ms was too tight under that load;
+        // 2.5s comfortably covers a cold decode while still bounding a genuine hang.
+        val deadline = SystemClock.uptimeMillis() + 2500L
         while (SystemClock.uptimeMillis() < deadline) {
             val posMs = engine.positionMs()
             if (posMs >= 0 && kotlin.math.abs(posMs * 1000L - targetUs) <= tolUs) return
@@ -846,7 +857,11 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
         } else {
             ProjectEdit.AddTransition(trackId, boundary, name, durationUs)
         }
-        commit(_state.value.project.apply(edit))
+        // Manual undo + setProject (NOT commit) so we drive the reconcile + one-shot
+        // preview ourselves — commit()'s debounced rebuild ends paused and would kill
+        // the play. One discrete tap = one undo entry, same as 文字→动画.
+        pushUndoAndSet(_state.value.project.apply(edit))
+        previewTransition(boundary)
     }
 
     private fun onApplyTransitionToAll(name: String, durationUs: Long) {
@@ -858,7 +873,125 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
         for (i in 0 until clips.size - 1) {
             p = p.apply(ProjectEdit.AddTransition(track.id, clips[i].id, name, durationUs))
         }
-        commit(p)
+        pushUndoAndSet(p)
+        // Preview the currently selected boundary (剪映 也会播一遍).
+        previewTransition(_state.value.selectedBoundaryId)
+    }
+
+    /** Live 转场时长 drag (剪映 跟手 + 边滑边生效): no undo, a native hot path streams
+     *  the new window width per slider-move — zero reconcile, no playback (剪映 拖动
+     *  时不播). Lazily snapshots the pre-gesture project so the matching
+     *  [onSetTransitionDurationCommit] collapses the whole drag into one undo. */
+    private fun onSetTransitionDurationLive(durationUs: Long) {
+        val boundary = _state.value.selectedBoundaryId ?: return
+        val track = _state.value.project.mainVideoTrack ?: return
+        // 无 (no transition here) has nothing to size — ignore.
+        val existing = track.transitionAfter(boundary) ?: return
+        if (transitionSessionBase == null) transitionSessionBase = _state.value.project
+        // Re-add at the new width; TransitionMath re-clamps to a legal duration.
+        val newProject = _state.value.project.apply(
+            ProjectEdit.AddTransition(EditProject.MAIN_VIDEO_TRACK, boundary, existing.name, durationUs),
+        )
+        setProject(newProject)
+        // 转场时长 热路径 (rule: native hot path > warm reconcile). Push the ACTUALLY
+        // CLAMPED width straight to the live Compositor — the blend window updates on
+        // the next composite with no timeline diff. Fall back to a coalescing warm
+        // reconcile only if the clip/transition isn't live yet, or it collapsed to 无.
+        val tx = newProject.mainVideoTrack?.transitionAfter(boundary)
+        val idx = newProject.mainVideoTrack?.sortedClips?.indexOfFirst { it.id == boundary } ?: -1
+        val pushed = tx != null && idx >= 0 &&
+            engine.setTransitionDuration(EditProject.MAIN_VIDEO_TRACK, idx, tx.durationUs / 1000L)
+        if (!pushed) scheduleLiveReconcile()
+    }
+
+    /** Commit a 转场时长 drag (slider released): collapse the gesture into ONE undo
+     *  (base → final), persist, then play the window once (剪映 松手播一遍). */
+    private fun onSetTransitionDurationCommit(durationUs: Long) {
+        val base = transitionSessionBase
+        transitionSessionBase = null
+        val boundary = _state.value.selectedBoundaryId
+        val track = _state.value.project.mainVideoTrack
+        val existing = boundary?.let { track?.transitionAfter(it) }
+        val finalProject = if (boundary != null && existing != null) {
+            _state.value.project.apply(
+                ProjectEdit.AddTransition(EditProject.MAIN_VIDEO_TRACK, boundary, existing.name, durationUs),
+            )
+        } else {
+            _state.value.project
+        }
+        // One undo for the whole gesture, only when it actually changed something.
+        if (base != null && base != finalProject) {
+            undoStack.addLast(base)
+            if (undoStack.size > MAX_HISTORY) undoStack.removeFirst()
+            redoStack.clear()
+        }
+        setProject(finalProject)
+        if (boundary != null && finalProject.mainVideoTrack?.transitionAfter(boundary) != null) {
+            previewTransition(boundary)  // 剪映 松手播一遍
+        } else {
+            // Collapsed to 无: settle the removal via a warm reconcile, no play.
+            viewModelScope.launch { reconcileLive() }
+        }
+    }
+
+    /** Record an undo entry + set the project WITHOUT scheduling commit()'s debounced
+     *  rebuild — the caller drives the reconcile (e.g. a one-shot preview) instead. */
+    private fun pushUndoAndSet(newProject: EditProject) {
+        undoStack.addLast(_state.value.project)
+        if (undoStack.size > MAX_HISTORY) undoStack.removeFirst()
+        redoStack.clear()
+        setProject(newProject)
+    }
+
+    /**
+     * 剪映: applying / adjusting a Transition immediately plays its window ONCE so
+     * you see the blend. Mirrors the 文字→动画 entrance preview: a lightweight warm
+     * reconcile, then play [T0 - D/2 - leadIn, T0 + D/2] and pause on the far side.
+     * A removed / invalid boundary just reconciles + pauses.
+     */
+    private fun previewTransition(boundaryId: String?) {
+        previewJob?.cancel()
+        styleLiveJob?.cancel()
+        previewJob = viewModelScope.launch {
+            // The project already carries this transition (onSetTransition et al.
+            // setProject BEFORE calling us), so we can resolve the window up front
+            // and steer the reconcile to land where the preview starts.
+            val track = _state.value.project.mainVideoTrack
+            val tx = boundaryId?.let { id -> track?.transitionAfter(id) }
+            val outClip = boundaryId?.let { id -> track?.clips?.firstOrNull { it.id == id } }
+            if (tx == null || outClip == null) {
+                reconcileLive()
+                engine.pause()
+                _state.update { it.copy(isPlaying = false) }
+                return@launch
+            }
+            // T0 = the shared boundary; the window straddles it D/2 each side, plus a
+            // short lead-in so the blend is already on-screen when play() starts.
+            val t0 = outClip.timelineEndUs
+            val half = tx.durationUs / 2
+            val leadInUs = 100_000L
+            val playFromUs = (t0 - half - leadInUs).coerceAtLeast(0L)
+            val endUs = t0 + half
+            // Land the warm rebuild (+ frozen-frame prewarm) DIRECTLY at the preview
+            // start: set the playhead first so reconcile decodes/settles there, then
+            // the confirming seek below is a no-op instead of a second cold seek.
+            // Previously reconcile landed at the current playhead (the boundary) and
+            // we then paid a fresh cold seek+decode back to playFromUs — that second
+            // seek is what made the preview take "several seconds" to start, and when
+            // it outran awaitSeekSettled's budget play() resumed from the stale
+            // boundary position (past the window) so the animation was skipped.
+            _state.update { it.copy(playheadUs = playFromUs) }
+            reconcileLive()
+            if (!engine.isPrepared) return@launch
+            engine.seekMs(playFromUs / 1000L, interactive = false)
+            guardPoll()
+            awaitSeekSettled(playFromUs)
+            _state.update { it.copy(isPlaying = true) }
+            engine.play()
+            delay((endUs - playFromUs) / 1000L)
+            engine.pause()
+            _state.update { it.copy(isPlaying = false, playheadUs = endUs) }
+        }
     }
 
     private fun onTransformCommit(scale: Float, tx: Float, ty: Float, rot: Float) {

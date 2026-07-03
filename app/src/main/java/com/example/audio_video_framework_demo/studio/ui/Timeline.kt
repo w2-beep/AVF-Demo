@@ -676,7 +676,9 @@ fun Timeline(
                                 if (pos.y !in videoTop..(videoTop + videoPx)) return@run null
                                 val cs = vt.sortedClips
                                 var best: String? = null
-                                var bestDx = 16f
+                                // Match the enlarged chip half-width so taps anywhere on
+                                // the visible 转场 button register (nearest boundary wins).
+                                var bestDx = 26f
                                 for (i in 0 until cs.size - 1) {
                                     val bx = centerX + (cs[i].timelineEndUs - playheadState.value) * pxPerUs0
                                     val d = kotlin.math.abs(pos.x - bx)
@@ -734,11 +736,14 @@ fun Timeline(
                 state.project.mainVideoTrack?.let { vt ->
                     val cs = vt.sortedClips
                     val cy = videoTop + videoPx / 2f
+                    // Chip sized to the filmstrip band (剪映 转场按钮 ~ 半个胶片带高),
+                    // clamped so it stays tappable on short bands and not huge on tall.
+                    val chipR = (videoPx * 0.26f).coerceIn(20f, 34f)
                     for (i in 0 until cs.size - 1) {
                         val bx = usToX(cs[i].timelineEndUs)
                         if (bx < -20f || bx > size.width + 20f) continue
                         drawTransitionChip(
-                            this, bx, cy,
+                            this, bx, cy, chipR,
                             active = vt.transitionAfter(cs[i].id) != null,
                             selected = state.selectedBoundaryId == cs[i].id,
                         )
@@ -1133,27 +1138,35 @@ private fun drawKeyframeDiamond(scope: DrawScope, cx: Float, cy: Float, filled: 
 // rounded square holding a bowtie glyph when a Transition is applied, else a faint
 // "+" affordance to add one. An accent ring marks the selected boundary.
 private fun drawTransitionChip(
-    scope: DrawScope, cx: Float, cy: Float, active: Boolean, selected: Boolean,
+    scope: DrawScope, cx: Float, cy: Float, r: Float, active: Boolean, selected: Boolean,
 ) = with(scope) {
-    val r = 11f
-    val bg = if (active) StudioColors.Accent else Color(0xCC1C1C1E)
-    val border = if (selected) StudioColors.Accent else Color(0xFFFFFFFF)
-    drawRoundRectCompat(bg, cx - r, cy - r, r * 2, r * 2, 5f)
-    drawRoundRectCompat(
-        border, cx - r, cy - r, r * 2, r * 2, 5f,
-        fill = false, stroke = if (selected) 2.5f else 1.5f,
-    )
-    val g = 4.5f
+    // 剪映 转场按钮: 白底圆角方块 + 黑色图标。无转场画一条竖线「|」(点一下加转场),
+    // 已加转场画黑色蝶结「⋈」; 选中时外圈描一层高亮蓝环。`r` = 半径(按胶片带高
+    // 自适应, 由调用处传入), 图标 / 圆角 / 描边全部随 r 等比缩放。
+    val corner = r * 0.42f
+    // Soft drop shadow so the white chip separates from the bright filmstrip.
+    drawRoundRectCompat(Color(0x40000000), cx - r, cy - r + r * 0.14f, r * 2, r * 2, corner)
+    drawRoundRectCompat(Color.White, cx - r, cy - r, r * 2, r * 2, corner)
+    if (selected) {
+        val o = r * 0.11f
+        drawRoundRectCompat(
+            StudioColors.Accent, cx - r - o, cy - r - o, r * 2 + o * 2, r * 2 + o * 2, corner + o,
+            fill = false, stroke = r * 0.16f,
+        )
+    }
+    val glyph = Color(0xFF1C1C1E)
     if (active) {
-        // Bowtie (two triangles meeting at the centre) = the transition symbol.
+        // Bowtie ▷◁ (two triangles meeting at the centre) = a transition sits here.
+        val g = r * 0.5f
         val p = androidx.compose.ui.graphics.Path().apply {
-            moveTo(cx - g, cy - g); lineTo(cx - g, cy + g); lineTo(cx, cy); close()
-            moveTo(cx + g, cy - g); lineTo(cx + g, cy + g); lineTo(cx, cy); close()
+            moveTo(cx - g, cy - g); lineTo(cx, cy); lineTo(cx - g, cy + g); close()
+            moveTo(cx + g, cy - g); lineTo(cx, cy); lineTo(cx + g, cy + g); close()
         }
-        drawPath(p, Color.White)
+        drawPath(p, glyph)
     } else {
-        drawLine(Color.White, Offset(cx - g, cy), Offset(cx + g, cy), strokeWidth = 2f)
-        drawLine(Color.White, Offset(cx, cy - g), Offset(cx, cy + g), strokeWidth = 2f)
+        // Empty boundary: a slim vertical bar (剪映 默认边界，点一下加转场).
+        val h = r * 0.55f
+        drawLine(glyph, Offset(cx, cy - h), Offset(cx, cy + h), strokeWidth = r * 0.2f)
     }
 }
 

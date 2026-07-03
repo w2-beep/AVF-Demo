@@ -723,10 +723,15 @@ private fun TransitionPanel(state: StudioUiState, onIntent: (EditorIntent) -> Un
         )
         androidx.compose.material3.Slider(
             value = (durationUs / 1_000_000f).coerceIn(0.1f, 3f),
-            onValueChange = { durationUs = (it * 1_000_000f).toLong() },
+            // 剪映 转场时长: drag streams a native hot-path update (跟手, 不播); release
+            // folds one undo + plays the window once. No-op while 无 is selected.
+            onValueChange = {
+                durationUs = (it * 1_000_000f).toLong()
+                if (currentName != null) onIntent(EditorIntent.SetTransitionDurationLive(durationUs))
+            },
             valueRange = 0.1f..3f,
             onValueChangeFinished = {
-                currentName?.let { onIntent(EditorIntent.SetTransitionSelected(it, durationUs)) }
+                if (currentName != null) onIntent(EditorIntent.SetTransitionDurationCommit(durationUs))
             },
         )
         Button(

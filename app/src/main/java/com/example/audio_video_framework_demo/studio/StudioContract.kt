@@ -164,6 +164,14 @@ sealed interface EditorIntent {
     data class SetTransitionSelected(val name: String?, val durationUs: Long) : EditorIntent
     /** Apply one Transition to EVERY main-track internal boundary (剪映 应用到全部). */
     data class ApplyTransitionToAll(val name: String, val durationUs: Long) : EditorIntent
+    /** Live duration drag on the selected boundary's Transition (剪映 转场时长 跟手):
+     *  no undo, a native hot path streams the new window width per slider-move.
+     *  Snapshots the pre-drag project on the first Live; closed by
+     *  [SetTransitionDurationCommit]. No-op if the boundary has no transition. */
+    data class SetTransitionDurationLive(val durationUs: Long) : EditorIntent
+    /** Commit a transition-duration drag (slider released): collapse the gesture
+     *  into ONE undo (base→final), persist, then play the window once (剪映 松手播一遍). */
+    data class SetTransitionDurationCommit(val durationUs: Long) : EditorIntent
 
     // --- selection / ui-only ---
     data class Select(val clipId: String?) : EditorIntent

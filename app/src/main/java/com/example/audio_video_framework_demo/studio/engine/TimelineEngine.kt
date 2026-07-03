@@ -379,6 +379,17 @@ class TimelineEngine {
     ): Pair<Int, Int>? =
         editor?.measureText(content, sizeFrac, canvasWidth, canvasHeight, style)
 
+    /**
+     * Live-set one Boundary Transition's window width WITHOUT a rebuild/reconcile
+     * (剪映 转场时长 热路径; sibling of [setClipTransform]). [afterClipIndex] is the
+     * outgoing clip's position in its track's timeline order (same resolution as
+     * [addAll]'s transition replay). Returns false if the editor isn't prepared or
+     * no live transition matches (caller falls back to a warm reconcile).
+     */
+    @Synchronized
+    fun setTransitionDuration(trackId: String, afterClipIndex: Int, durationMs: Long): Boolean =
+        editor?.setTransitionDuration(trackId, afterClipIndex, durationMs) ?: false
+
     @Synchronized fun play(): Boolean = editor?.play() ?: false
     @Synchronized fun pause(): Boolean = editor?.pause() ?: false
     @Synchronized fun seekMs(ms: Long, interactive: Boolean): Boolean =

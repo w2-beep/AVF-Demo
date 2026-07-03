@@ -1165,6 +1165,35 @@ JNI_FN(jboolean, nativeAddTransition)(JNIEnv* env, jobject, jlong handle,
     return JNI_TRUE;
 }
 
+// Live-set one Boundary Transition's window width by identity WITHOUT a
+// reconcile/rebuild (剪映 转场时长 热路径; sibling of nativeSetClipTransform). The
+// host streams this per slider-move so the transition tracks the finger; it
+// reconciles only on commit (one undo). Returns false if not prepared or no
+// live transition matches (caller falls back to a warm reconcile).
+JNI_FN(jboolean, nativeSetTransitionDuration)(JNIEnv* env, jobject, jlong handle,
+                                              jstring jtrackId, jint afterClipIndex,
+                                              jlong durationMs) {
+    auto* h = holder_of(handle);
+    if (!h) return JNI_FALSE;
+
+    std::string track_id;
+    if (jtrackId) {
+        const char* tc = env->GetStringUTFChars(jtrackId, nullptr);
+        track_id = tc ? tc : "";
+        env->ReleaseStringUTFChars(jtrackId, tc);
+    }
+
+    auto r = h->editor->set_transition_duration(
+        track_id,
+        static_cast<std::size_t>(afterClipIndex < 0 ? 0 : afterClipIndex),
+        avf::ClockTime::from_milliseconds(durationMs));
+    if (!r) {
+        LOGE("set_transition_duration failed: %s", r.error().message().c_str());
+        return JNI_FALSE;
+    }
+    return JNI_TRUE;
+}
+
 // --- control ---------------------------------------------------------------
 
 #define SIMPLE_CTRL(name, method)                                          \

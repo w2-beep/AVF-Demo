@@ -214,7 +214,9 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
             is EditorIntent.SetFilmstripAnchor -> engine.setFilmstripAnchor(intent.target, intent.centerUs)
             is EditorIntent.SetFilmstripSurface -> engine.setFilmstripSurface(intent.target, intent.surface)
             is EditorIntent.SetFilmstripOverlayLayout ->
-                engine.setFilmstripOverlayLayout(intent.trackIds, intent.ys, intent.hs)
+                engine.setFilmstripOverlayLayout(
+                    intent.trackIds.toTypedArray(), intent.ys.toFloatArray(), intent.hs.toFloatArray(),
+                )
             is EditorIntent.SetFilmstripTrim ->
                 engine.setFilmstripTrim(
                     intent.clipId, intent.active, intent.startUs, intent.sourceInUs,

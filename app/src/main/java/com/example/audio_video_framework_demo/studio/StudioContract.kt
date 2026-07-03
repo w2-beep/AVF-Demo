@@ -181,10 +181,12 @@ sealed interface EditorIntent {
     // Overlay band (targets 2/3) tiles each overlay track's thumbnails into its row
     // [ys[i], ys[i]+hs[i]) (Overlay-Surface px). Parallel arrays, index-aligned by
     // [trackIds]. Re-emitted on vertical scroll / lane add-remove.
+    // Value semantics on purpose: List (not Array) so this data class's
+    // equals/hashCode compare by content, not reference (an Array would break both).
     data class SetFilmstripOverlayLayout(
-        val trackIds: Array<String>,
-        val ys: FloatArray,
-        val hs: FloatArray,
+        val trackIds: List<String>,
+        val ys: List<Float>,
+        val hs: List<Float>,
     ) : EditorIntent
 
     // Push a live, uncommitted trim PREVIEW for [clipId] while a trim handle is being

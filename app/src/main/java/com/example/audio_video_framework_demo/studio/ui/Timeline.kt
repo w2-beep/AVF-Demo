@@ -57,6 +57,7 @@ import androidx.compose.ui.unit.dp
 import com.example.audio_video_framework_demo.shared.AvfLog
 import com.example.audio_video_framework_demo.studio.EditorIntent
 import com.example.audio_video_framework_demo.studio.StudioUiState
+import com.example.audio_video_framework_demo.studio.model.ClipTrimMath
 import com.example.audio_video_framework_demo.studio.model.EditClip
 import com.example.audio_video_framework_demo.studio.model.EditTrack
 import com.example.audio_video_framework_demo.studio.model.TrackKind
@@ -336,8 +337,7 @@ fun Timeline(
                     hs.add(textRowPx)
                 }
             }
-            onIntent(EditorIntent.SetFilmstripOverlayLayout(
-                ids.toTypedArray(), ys.toFloatArray(), hs.toFloatArray()))
+            onIntent(EditorIntent.SetFilmstripOverlayLayout(ids, ys, hs))
         }
 
         fun usToX(us: Long) = centerX + (us - playheadUs) * pxPerUs
@@ -786,23 +786,15 @@ fun Timeline(
             // Trim range clamps (剪映: a handle stops at the material's edge). A video
             // clip cannot extend past its SOURCE — pulling `out` beyond sourceDuration
             // (or `in` below 0) only tiles the last cached frame → junk thumbnails
-            // "冒出来". So bound BOTH handles to the available source headroom (and the
-            // timeline origin), matching what the commit (applyTrim) will actually
-            // keep. Stills (image/text/freeze) have no source → free to stretch, capped
-            // only by the timeline origin and a minimum duration. All ranges are in
-            // TIMELINE px (the space trimLeftPx/trimRightPx accumulate in). Because the
-            // frame, both handles AND the live preview all read the clamped
-            // accumulators, they stop together at the edge.
-            val trimSpeed = if (sel.speed > 0f) sel.speed.toDouble() else 1.0
-            val minClipUs = 100_000L
-            val maxShrinkPx = ((sel.timelineDurationUs - minClipUs).coerceAtLeast(0L))
-                .toFloat() * pxPerUs
-            val rightExtendPx = if (sel.isStill || sel.sourceDurationUs <= 0) Float.MAX_VALUE
-                else (((sel.sourceDurationUs - sel.effectiveSourceOutUs).coerceAtLeast(0L))
-                    .toDouble() / trimSpeed).toFloat() * pxPerUs
-            val leftExtendBySrcPx = if (sel.isStill) Float.MAX_VALUE
-                else (sel.sourceInUs.toDouble() / trimSpeed).toFloat() * pxPerUs
-            val leftExtendPx = minOf(leftExtendBySrcPx, sel.timelineStartUs.toFloat() * pxPerUs)
+            // "冒出来". Stills (image/text/freeze) have no source → free to stretch,
+            // capped only by the timeline origin and a minimum duration. All ranges are
+            // in TIMELINE px (the space trimLeftPx/trimRightPx accumulate in). The math
+            // lives in ClipTrimMath so the frame, both handles AND the live preview all
+            // read ONE derivation and stop together at the edge.
+            val trimClamps = ClipTrimMath.clamps(sel, pxPerUs)
+            val leftExtendPx = trimClamps.leftExtendPx
+            val rightExtendPx = trimClamps.rightExtendPx
+            val maxShrinkPx = trimClamps.maxShrinkPx
 
             // Gesture-restart key for the trim handles. The onDrag/onDragEnd closures
             // capture `sel` + the clamps above; Compose only re-runs a pointerInput
@@ -917,87 +909,39 @@ fun Timeline(
 // --- gesture commit helpers ------------------------------------------------
 
 /**
- * Build the live trim PREVIEW (剪映 跟手) matching the on-screen selection frame,
- * which pins the NON-dragged edge (`left = base + trimLeftPx`, `width = base +
- * trimRightPx − trimLeftPx`). Feeding the engine the SAME geometry makes the
- * Filmstrip band follow the handle in lock-step; the drag's commit (reconcile)
- * then clears the preview and reflows to the repacked result. Microseconds;
- * sourceOut/stillDuration = −1 means "none". Mirrors commit{Left,Right}Trim's
- * source math but keeps the visible edge pinned instead of repacking.
+ * Wrap [ClipTrimMath.preview] as the engine intent that makes the Filmstrip band
+ * follow the finger (剪映 跟手). The geometry (pin the non-dragged edge, still vs
+ * media, clamps) lives in ClipTrimMath so preview / commit / clamps can't drift;
+ * here we only adapt the value to [EditorIntent.SetFilmstripTrim] and log it.
  */
 private fun filmTrimPreview(
     clip: EditClip, dxPx: Float, pxPerUs: Float, left: Boolean,
 ): EditorIntent.SetFilmstripTrim {
-    val dxUs = (dxPx / pxPerUs).toLong()
-    val speed = if (clip.speed > 0f) clip.speed.toDouble() else 1.0
-    return if (clip.isStill) {
-        // A still tiles ONE image over its span; only the span edge needs to move.
-        if (left) {
-            val newDur = (clip.stillDurationUs - dxUs).coerceAtLeast(100_000L)
-            EditorIntent.SetFilmstripTrim(
-                clipId = clip.id, active = true,
-                startUs = (clip.timelineStartUs + dxUs).coerceAtLeast(0L),
-                sourceInUs = clip.sourceInUs, sourceOutUs = -1L,
-                stillDurationUs = newDur, speed = speed,
-            )
-        } else {
-            EditorIntent.SetFilmstripTrim(
-                clipId = clip.id, active = true,
-                startUs = clip.timelineStartUs,
-                sourceInUs = clip.sourceInUs, sourceOutUs = -1L,
-                stillDurationUs = (clip.stillDurationUs + dxUs).coerceAtLeast(100_000L),
-                speed = speed,
-            )
-        }
-    } else if (left) {
-        // Pin the right edge: start + in move together so timeline_end stays put.
-        val newIn = (clip.sourceInUs + (dxUs * speed).toLong()).coerceAtLeast(0L)
-        val newStart = (clip.timelineStartUs + dxUs).coerceAtLeast(0L)
-        AvfLog.info(FILM_TAG, "trimPrev L dxPx=$dxPx dxUs=$dxUs " +
-            "start=${clip.timelineStartUs}->$newStart in=${clip.sourceInUs}->$newIn " +
-            "out=${clip.effectiveSourceOutUs} end~=${newStart + ((clip.effectiveSourceOutUs - newIn) / speed).toLong()}")
-        EditorIntent.SetFilmstripTrim(
-            clipId = clip.id, active = true,
-            startUs = newStart, sourceInUs = newIn,
-            sourceOutUs = clip.effectiveSourceOutUs, stillDurationUs = -1L, speed = speed,
-        )
-    } else {
-        // Pin the left edge: only the out-point (right edge) moves.
-        val newOut = (clip.effectiveSourceOutUs + (dxUs * speed).toLong())
-            .coerceAtLeast(clip.sourceInUs + 100_000L)
-        AvfLog.info(FILM_TAG, "trimPrev R dxPx=$dxPx dxUs=$dxUs " +
-            "in=${clip.sourceInUs} out=${clip.effectiveSourceOutUs}->$newOut " +
-            "start=${clip.timelineStartUs} end~=${clip.timelineStartUs + ((newOut - clip.sourceInUs) / speed).toLong()} " +
-            "oldEnd=${clip.timelineEndUs}")
-        EditorIntent.SetFilmstripTrim(
-            clipId = clip.id, active = true,
-            startUs = clip.timelineStartUs, sourceInUs = clip.sourceInUs,
-            sourceOutUs = newOut, stillDurationUs = -1L, speed = speed,
-        )
+    val p = ClipTrimMath.preview(clip, dxPx, pxPerUs, left)
+    AvfLog.info(FILM_TAG, "trimPrev ${if (left) "L" else "R"} dxPx=$dxPx " +
+        "start=${clip.timelineStartUs}->${p.startUs} in=${clip.sourceInUs}->${p.sourceInUs} " +
+        "out=${clip.effectiveSourceOutUs}->${p.sourceOutUs} still=${p.stillDurationUs} oldEnd=${clip.timelineEndUs}")
+    return EditorIntent.SetFilmstripTrim(
+        clipId = clip.id, active = true,
+        startUs = p.startUs, sourceInUs = p.sourceInUs,
+        sourceOutUs = p.sourceOutUs, stillDurationUs = p.stillDurationUs, speed = p.speed,
+    )
+}
+
+// Both handles commit through ClipTrimMath.commit (the same geometry the live
+// preview and clamps read), then map its result to the undoable edit intent.
+private fun commitTrim(clip: EditClip, dxPx: Float, pxPerUs: Float, left: Boolean, onIntent: (EditorIntent) -> Unit) {
+    when (val c = ClipTrimMath.commit(clip, dxPx, pxPerUs, left)) {
+        is ClipTrimMath.Commit.Move -> onIntent(EditorIntent.MoveSelected(c.startUs))
+        is ClipTrimMath.Commit.Trim -> onIntent(EditorIntent.TrimSelected(c.sourceInUs, c.sourceOutUs))
     }
 }
 
-private fun commitLeftTrim(clip: EditClip, dxPx: Float, pxPerUs: Float, onIntent: (EditorIntent) -> Unit) {
-    val dxTimelineUs = (dxPx / pxPerUs).toLong()
-    if (clip.isStill) {
-        // Drag left edge = move the still's start.
-        onIntent(EditorIntent.MoveSelected((clip.timelineStartUs + dxTimelineUs).coerceAtLeast(0L)))
-    } else {
-        val newIn = clip.sourceInUs + (dxTimelineUs * clip.speed).toLong()
-        onIntent(EditorIntent.TrimSelected(newIn.coerceAtLeast(0L), clip.effectiveSourceOutUs))
-    }
-}
+private fun commitLeftTrim(clip: EditClip, dxPx: Float, pxPerUs: Float, onIntent: (EditorIntent) -> Unit) =
+    commitTrim(clip, dxPx, pxPerUs, left = true, onIntent = onIntent)
 
-private fun commitRightTrim(clip: EditClip, dxPx: Float, pxPerUs: Float, onIntent: (EditorIntent) -> Unit) {
-    val dxTimelineUs = (dxPx / pxPerUs).toLong()
-    if (clip.isStill) {
-        val newDur = (clip.stillDurationUs + dxTimelineUs).coerceAtLeast(100_000L)
-        onIntent(EditorIntent.TrimSelected(0L, newDur))
-    } else {
-        val newOut = clip.effectiveSourceOutUs + (dxTimelineUs * clip.speed).toLong()
-        onIntent(EditorIntent.TrimSelected(clip.sourceInUs, newOut.coerceAtLeast(clip.sourceInUs + 100_000L)))
-    }
-}
+private fun commitRightTrim(clip: EditClip, dxPx: Float, pxPerUs: Float, onIntent: (EditorIntent) -> Unit) =
+    commitTrim(clip, dxPx, pxPerUs, left = false, onIntent = onIntent)
 
 /** Where a long-press cross-lane drag (ADR-0005) lands: an existing text lane,
  *  a brand-new lane (dropped below all lanes), or neither ([trackId] null +

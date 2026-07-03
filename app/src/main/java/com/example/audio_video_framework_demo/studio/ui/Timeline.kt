@@ -669,8 +669,25 @@ fun Timeline(
                                     null
                                 }
                             }
+                            // A tap near a main-track internal boundary selects that
+                            // Transition Boundary (剪映 转场) rather than a clip.
+                            val boundaryHit = run {
+                                val vt = state.project.mainVideoTrack ?: return@run null
+                                if (pos.y !in videoTop..(videoTop + videoPx)) return@run null
+                                val cs = vt.sortedClips
+                                var best: String? = null
+                                var bestDx = 16f
+                                for (i in 0 until cs.size - 1) {
+                                    val bx = centerX + (cs[i].timelineEndUs - playheadState.value) * pxPerUs0
+                                    val d = kotlin.math.abs(pos.x - bx)
+                                    if (d <= bestDx) { bestDx = d; best = cs[i].id }
+                                }
+                                best
+                            }
                             if (kfHit != null) {
                                 onIntent(EditorIntent.Seek(kfHit, interactive = false))
+                            } else if (boundaryHit != null) {
+                                onIntent(EditorIntent.SelectBoundary(boundaryHit))
                             } else {
                                 val hit = hitTest(state.project.tracks, tappedUs, pos.y, videoTop, videoPx, tTop, textRowPx, overlayLanes)
                                 onIntent(EditorIntent.Select(hit?.id))
@@ -708,6 +725,25 @@ fun Timeline(
             }
             if (selTrackKind == TrackKind.Video) {
                 state.selectedClip?.let { drawSelKeyframes(it, videoTop, videoPx) }
+            }
+
+            // Transition Boundary chips (剪映 转场): one per internal main-track
+            // boundary — filled when a Transition sits there, an outline "+" when
+            // empty, accent ring when selected. Hidden mid-drag (boundaries move).
+            if (dragging == null) {
+                state.project.mainVideoTrack?.let { vt ->
+                    val cs = vt.sortedClips
+                    val cy = videoTop + videoPx / 2f
+                    for (i in 0 until cs.size - 1) {
+                        val bx = usToX(cs[i].timelineEndUs)
+                        if (bx < -20f || bx > size.width + 20f) continue
+                        drawTransitionChip(
+                            this, bx, cy,
+                            active = vt.transitionAfter(cs[i].id) != null,
+                            selected = state.selectedBoundaryId == cs[i].id,
+                        )
+                    }
+                }
             }
 
             // SCROLLABLE region below the video strip (audio mirror + text lanes),
@@ -1090,6 +1126,34 @@ private fun drawKeyframeDiamond(scope: DrawScope, cx: Float, cy: Float, filled: 
         drawPath(path, StudioColors.Accent, style = androidx.compose.ui.graphics.drawscope.Stroke(width = 3f))
     } else {
         drawPath(path, Color(0xCC000000), style = androidx.compose.ui.graphics.drawscope.Stroke(width = 1.5f))
+    }
+}
+
+// A Transition Boundary chip (剪映 转场) centered on a main-track boundary: a small
+// rounded square holding a bowtie glyph when a Transition is applied, else a faint
+// "+" affordance to add one. An accent ring marks the selected boundary.
+private fun drawTransitionChip(
+    scope: DrawScope, cx: Float, cy: Float, active: Boolean, selected: Boolean,
+) = with(scope) {
+    val r = 11f
+    val bg = if (active) StudioColors.Accent else Color(0xCC1C1C1E)
+    val border = if (selected) StudioColors.Accent else Color(0xFFFFFFFF)
+    drawRoundRectCompat(bg, cx - r, cy - r, r * 2, r * 2, 5f)
+    drawRoundRectCompat(
+        border, cx - r, cy - r, r * 2, r * 2, 5f,
+        fill = false, stroke = if (selected) 2.5f else 1.5f,
+    )
+    val g = 4.5f
+    if (active) {
+        // Bowtie (two triangles meeting at the centre) = the transition symbol.
+        val p = androidx.compose.ui.graphics.Path().apply {
+            moveTo(cx - g, cy - g); lineTo(cx - g, cy + g); lineTo(cx, cy); close()
+            moveTo(cx + g, cy - g); lineTo(cx + g, cy + g); lineTo(cx, cy); close()
+        }
+        drawPath(p, Color.White)
+    } else {
+        drawLine(Color.White, Offset(cx - g, cy), Offset(cx + g, cy), strokeWidth = 2f)
+        drawLine(Color.White, Offset(cx, cy - g), Offset(cx, cy + g), strokeWidth = 2f)
     }
 }
 

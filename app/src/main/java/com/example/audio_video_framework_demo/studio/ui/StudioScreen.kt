@@ -66,8 +66,10 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import com.example.audio_video_framework_demo.NativeEditor
 import com.example.audio_video_framework_demo.studio.EditorIntent
 import com.example.audio_video_framework_demo.studio.StudioUiState
+import com.example.audio_video_framework_demo.studio.model.TransitionMath
 
 @Composable
 fun StudioScreen(
@@ -455,7 +457,8 @@ private fun BoxScope.ToolOverlay(
             StudioTools.TEXT -> TextPanel(state, onIntent)
             StudioTools.PIP -> PipPanel(onAddPipClick)
             StudioTools.SPEED -> SpeedPanel(state, onIntent)
-            StudioTools.EFFECT, StudioTools.TRANSITION, StudioTools.RATIO -> PlaceholderPanel(toolId)
+            StudioTools.TRANSITION -> TransitionPanel(state, onIntent)
+            StudioTools.EFFECT, StudioTools.RATIO -> PlaceholderPanel(toolId)
         }
     }
 }
@@ -655,6 +658,109 @@ private fun SpeedPanel(state: StudioUiState, onIntent: (EditorIntent) -> Unit) {
             Spacer(Modifier.width(8.dp))
             Text("变调（音高随速度）", color = StudioColors.OnSurface, fontSize = 13.sp)
         }
+    }
+}
+
+// 剪映-style Chinese labels for the native Transition Definition catalogue
+// (NativeEditor.availableTransitions()). Unmapped names fall back to their id.
+private val TRANSITION_LABELS = linkedMapOf(
+    "dissolve" to "叠化",
+    "fade" to "闪黑",
+    "wipe-left" to "左擦",
+    "wipe-right" to "右擦",
+    "wipe-up" to "上擦",
+    "wipe-down" to "下擦",
+    "crosswarp" to "交叉扭曲",
+    "directional-warp" to "方向扭曲",
+    "wind" to "风声",
+    "ripple" to "波纹",
+    "crosshatch" to "网格",
+)
+
+private fun transitionLabel(name: String): String = TRANSITION_LABELS[name] ?: name
+
+/**
+ * 转场 panel (剪映-style): edits the Transition on the selected Transition Boundary.
+ * A grid of the native catalogue (「无」 removes it) + a window-length slider +
+ * 「应用到全部」. Each discrete choice is one undo + a warm reconcile; the slider
+ * re-applies the current Transition with the new length on release.
+ */
+@Composable
+private fun TransitionPanel(state: StudioUiState, onIntent: (EditorIntent) -> Unit) {
+    PanelContainer {
+        if (state.selectedBoundaryId == null) {
+            Text(
+                "点击主轨两个片段之间的转场按钮来添加转场",
+                color = StudioColors.OnSurfaceMuted, fontSize = 13.sp,
+            )
+            return@PanelContainer
+        }
+        val applied = state.selectedBoundaryTransition
+        val currentName = applied?.name
+        var durationUs by remember(state.selectedBoundaryId) {
+            mutableStateOf(applied?.durationUs ?: TransitionMath.DEFAULT_US)
+        }
+        val names = remember { NativeEditor.availableTransitions().toList() }
+        // 「无」 (null) first, then the whole catalogue.
+        val options: List<String?> = listOf(null) + names
+        options.chunked(4).forEach { row ->
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                row.forEach { name ->
+                    TransitionOption(
+                        label = name?.let { transitionLabel(it) } ?: "无",
+                        selected = name == currentName,
+                        modifier = Modifier.weight(1f),
+                    ) { onIntent(EditorIntent.SetTransitionSelected(name, durationUs)) }
+                }
+                repeat(4 - row.size) { Spacer(Modifier.weight(1f)) }
+            }
+            Spacer(Modifier.height(8.dp))
+        }
+        Spacer(Modifier.height(4.dp))
+        Text(
+            "时长 ${"%.1f".format(durationUs / 1_000_000f)}s",
+            color = StudioColors.OnSurface, fontSize = 14.sp,
+        )
+        androidx.compose.material3.Slider(
+            value = (durationUs / 1_000_000f).coerceIn(0.1f, 3f),
+            onValueChange = { durationUs = (it * 1_000_000f).toLong() },
+            valueRange = 0.1f..3f,
+            onValueChangeFinished = {
+                currentName?.let { onIntent(EditorIntent.SetTransitionSelected(it, durationUs)) }
+            },
+        )
+        Button(
+            onClick = { currentName?.let { onIntent(EditorIntent.ApplyTransitionToAll(it, durationUs)) } },
+            enabled = currentName != null,
+        ) { Text("应用到全部") }
+    }
+}
+
+@Composable
+private fun TransitionOption(
+    label: String,
+    selected: Boolean,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit,
+) {
+    Box(
+        modifier
+            .height(44.dp)
+            .clip(RoundedCornerShape(8.dp))
+            .background(if (selected) StudioColors.Accent.copy(alpha = 0.22f) else StudioColors.SurfaceVariant)
+            .border(
+                width = if (selected) 1.5.dp else 0.dp,
+                color = if (selected) StudioColors.Accent else Color.Transparent,
+                shape = RoundedCornerShape(8.dp),
+            )
+            .clickable(onClick = onClick),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            label,
+            color = if (selected) StudioColors.Accent else StudioColors.OnSurface,
+            fontSize = 12.sp,
+        )
     }
 }
 

@@ -38,7 +38,7 @@ object StudioTools {
         StudioTool(PIP, "画中画", Icons.Filled.PictureInPicture),
         StudioTool(SPEED, "变速", Icons.Filled.Speed),
         StudioTool(EFFECT, "特效", Icons.Filled.AutoAwesome, placeholder = true),
-        StudioTool(TRANSITION, "转场", Icons.Filled.Animation, placeholder = true),
+        StudioTool(TRANSITION, "转场", Icons.Filled.Animation),
         StudioTool(RATIO, "比例", Icons.Filled.AspectRatio, placeholder = true),
     )
 

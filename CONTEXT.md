@@ -35,3 +35,13 @@ into (a second window beside the Preview Surface). The host owns the window and
 supplies the visible time range, zoom, and per-clip rects; the engine does the
 GL. Ruler, trim handles, playhead and selection stay Compose, layered on top.
 _Avoid_: thumbnail view, GL timeline (the host draws no GL itself).
+
+**Transition Boundary**:
+A tappable point on the main Video track between two adjacent Clips where a
+Transition (剪映 转场) can be added / swapped / removed (ADR-0008). Rendered as a
+small chip centred on the boundary; identified by the OUTGOING Clip's id (so it
+survives trims / reorders). Selecting one is mutually exclusive with selecting a
+Clip. The Transition itself (dissolve, wipe, …) is the engine's concept — its
+authoring / timing model lives in `AVF/CONTEXT.md` + avf ADR-0029/0030; the host
+only owns the boundary, the picked name, and the window length.
+_Avoid_: "transition track" (a Transition is not a track — it lives ON a boundary).

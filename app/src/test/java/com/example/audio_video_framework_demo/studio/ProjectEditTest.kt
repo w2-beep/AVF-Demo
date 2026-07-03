@@ -197,4 +197,65 @@ class ProjectEditTest {
         assertTrue(textTracks.any { tt -> tt.clips.map { it.id }.toSet() == setOf("t1", "t3") })
         assertTrue(textTracks.any { tt -> tt.clips.map { it.id }.toSet() == setOf("t2") })
     }
+
+    // --- transitions (剪映 转场, avf ADR-0029/0030) --------------------------
+
+    private val main = EditProject.MAIN_VIDEO_TRACK
+
+    @Test
+    fun add_transition_attaches_to_the_boundary() {
+        val p = projectWith(videoClip("a", 4_000_000), videoClip("b", 6_000_000))
+            .apply(ProjectEdit.AddTransition(main, "a", "dissolve", 500_000))
+        val tx = p.mainVideoTrack!!.transitions
+        assertEquals(1, tx.size)
+        assertEquals("a", tx[0].afterClipId)
+        assertEquals("dissolve", tx[0].name)
+        assertEquals(500_000L, tx[0].durationUs)
+    }
+
+    @Test
+    fun add_transition_replaces_an_existing_one_on_the_same_boundary() {
+        val p = projectWith(videoClip("a", 4_000_000), videoClip("b", 6_000_000))
+            .apply(ProjectEdit.AddTransition(main, "a", "dissolve", 500_000))
+            .apply(ProjectEdit.AddTransition(main, "a", "wipe-left", 800_000))
+        val tx = p.mainVideoTrack!!.transitions
+        assertEquals(1, tx.size)
+        assertEquals("wipe-left", tx[0].name)
+        assertEquals(800_000L, tx[0].durationUs)
+    }
+
+    @Test
+    fun remove_transition_clears_the_boundary() {
+        val p = projectWith(videoClip("a", 4_000_000), videoClip("b", 6_000_000))
+            .apply(ProjectEdit.AddTransition(main, "a", "dissolve", 500_000))
+            .apply(ProjectEdit.RemoveTransition(main, "a"))
+        assertTrue(p.mainVideoTrack!!.transitions.isEmpty())
+    }
+
+    @Test
+    fun deleting_the_outgoing_clip_drops_its_transition() {
+        val p = projectWith(videoClip("a", 4_000_000), videoClip("b", 6_000_000))
+            .apply(ProjectEdit.AddTransition(main, "a", "dissolve", 500_000))
+            .apply(ProjectEdit.Delete("a"))
+        assertTrue(p.mainVideoTrack!!.transitions.isEmpty())
+    }
+
+    @Test
+    fun trimming_a_clip_reclamps_its_transition() {
+        // Trim "a" down to 0.2s so 2*min(0.2s, 6s) = 0.4s clamps the 0.5s window.
+        val p = projectWith(videoClip("a", 4_000_000), videoClip("b", 6_000_000))
+            .apply(ProjectEdit.AddTransition(main, "a", "dissolve", 500_000))
+            .apply(ProjectEdit.Trim("a", 0L, 200_000))
+        val tx = p.mainVideoTrack!!.transitions
+        assertEquals(1, tx.size)
+        assertEquals(400_000L, tx[0].durationUs)
+    }
+
+    @Test
+    fun splitting_the_outgoing_clip_drops_its_transition() {
+        val p = projectWith(videoClip("a", 10_000_000), videoClip("b", 6_000_000))
+            .apply(ProjectEdit.AddTransition(main, "a", "dissolve", 500_000))
+            .apply(ProjectEdit.Split("a", 3_000_000, "a2"))
+        assertTrue(p.mainVideoTrack!!.transitions.isEmpty())
+    }
 }

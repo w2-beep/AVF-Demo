@@ -118,6 +118,20 @@ sealed interface ProjectEdit {
         val rightClipId: String,
         val freezeDurationUs: Long,
     ) : ProjectEdit
+
+    /** Add (or replace) the boundary Transition after [afterClipId] on [trackId]
+     *  (剪映 转场, avf ADR-0029/0030). [durationUs] is the window D straddling the
+     *  boundary; [TransitionMath] clamps it legal and drops it if the boundary is
+     *  invalid, so a reconcile never trips native validation. */
+    data class AddTransition(
+        val trackId: String,
+        val afterClipId: String,
+        val name: String,
+        val durationUs: Long,
+    ) : ProjectEdit
+
+    /** Remove the boundary Transition after [afterClipId] on [trackId] (转场→无). */
+    data class RemoveTransition(val trackId: String, val afterClipId: String) : ProjectEdit
 }
 
 fun EditProject.apply(edit: ProjectEdit): EditProject = when (edit) {
@@ -137,6 +151,8 @@ fun EditProject.apply(edit: ProjectEdit): EditProject = when (edit) {
     is ProjectEdit.SetKeyframes -> applySetKeyframes(edit)
     is ProjectEdit.SetOpacity -> applySetOpacity(edit)
     is ProjectEdit.Freeze -> applyFreeze(edit)
+    is ProjectEdit.AddTransition -> applyAddTransition(edit)
+    is ProjectEdit.RemoveTransition -> applyRemoveTransition(edit)
 }
 
 // --- helpers ---------------------------------------------------------------
@@ -168,8 +184,13 @@ private fun packGapless(clips: List<EditClip>): List<EditClip> {
 private fun EditProject.replaceTrack(track: EditTrack): EditProject =
     copy(tracks = tracks.map { if (it.id == track.id) track else it })
 
-private fun EditProject.repackedVideo(track: EditTrack): EditTrack =
-    if (track.kind == TrackKind.Video) track.copy(clips = packGapless(track.clips)) else track
+private fun EditProject.repackedVideo(track: EditTrack): EditTrack {
+    val packed = if (track.kind == TrackKind.Video) track.copy(clips = packGapless(track.clips)) else track
+    // Any structural / timing change to the clips can invalidate a boundary
+    // Transition (orphaned by a delete, over-long after a trim, …); keep the set
+    // legal so a reconcile never trips native's transition validation.
+    return packed.copy(transitions = TransitionMath.reconcile(packed.clips, packed.transitions))
+}
 
 // --- edits -----------------------------------------------------------------
 
@@ -209,7 +230,11 @@ private fun EditProject.applySplit(edit: ProjectEdit.Split): EditProject {
             )
     }
     val newClips = track.clips.flatMap { if (it.id == c.id) listOf(left, right) else listOf(it) }
-    return replaceTrack(repackedVideo(track.copy(clips = newClips)))
+    // The split clip keeps its id on the LEFT half, so a Transition on its former
+    // right boundary would silently re-point to the new internal left|right cut.
+    // Drop it (v1) rather than re-key; the user re-adds on the intended boundary.
+    val prunedTx = track.transitions.filterNot { it.afterClipId == c.id }
+    return replaceTrack(repackedVideo(track.copy(clips = newClips, transitions = prunedTx)))
 }
 
 private fun EditProject.applyFreeze(edit: ProjectEdit.Freeze): EditProject {
@@ -246,7 +271,10 @@ private fun EditProject.applyFreeze(edit: ProjectEdit.Freeze): EditProject {
     val newClips = track.clips.flatMap {
         if (it.id == c.id) listOf(left, freeze, right) else listOf(it)
     }
-    return replaceTrack(repackedVideo(track.copy(clips = newClips)))
+    // Same as Split: the frozen clip keeps its id on the left half, so drop any
+    // Transition on its former right boundary rather than re-point it (v1).
+    val prunedTx = track.transitions.filterNot { it.afterClipId == c.id }
+    return replaceTrack(repackedVideo(track.copy(clips = newClips, transitions = prunedTx)))
 }
 
 private fun EditProject.applyDelete(edit: ProjectEdit.Delete): EditProject {
@@ -444,4 +472,23 @@ private fun EditProject.applyAddOverlay(edit: ProjectEdit.AddOverlay): EditProje
             copy(tracks = tracks + EditTrack(newId, TrackKind.Overlay, listOf(clip)))
         }
     }
+}
+
+private fun EditProject.applyAddTransition(edit: ProjectEdit.AddTransition): EditProject {
+    val track = tracks.firstOrNull { it.id == edit.trackId } ?: return this
+    // One Transition per boundary: replace any existing on this boundary.
+    val others = track.transitions.filterNot { it.afterClipId == edit.afterClipId }
+    val desired = others + ClipTransition(
+        afterClipId = edit.afterClipId,
+        name = edit.name,
+        durationUs = edit.durationUs.coerceAtLeast(TransitionMath.MIN_US),
+    )
+    return replaceTrack(track.copy(transitions = TransitionMath.reconcile(track.clips, desired)))
+}
+
+private fun EditProject.applyRemoveTransition(edit: ProjectEdit.RemoveTransition): EditProject {
+    val track = tracks.firstOrNull { it.id == edit.trackId } ?: return this
+    val remaining = track.transitions.filterNot { it.afterClipId == edit.afterClipId }
+    if (remaining.size == track.transitions.size) return this
+    return replaceTrack(track.copy(transitions = remaining))
 }

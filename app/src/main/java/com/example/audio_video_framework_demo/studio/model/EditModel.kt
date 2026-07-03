@@ -222,13 +222,37 @@ data class EditClip(
 private fun ClipKeyframe.toSnapshot() =
     XfSnapshot(scale, translateX, translateY, rotationDeg, opacity)
 
+/**
+ * One boundary Transition (剪映 转场, avf ADR-0029/0030): a two-input picture blend
+ * straddling the shared boundary between an OUTGOING clip and the clip immediately
+ * after it on ONE track. Keyed by the outgoing clip's id ([afterClipId]) rather than
+ * a positional index so it survives trims / reorders; the engine resolves the id to
+ * native's `after_clip_index` at add time. [name] is a Transition Definition name
+ * (one of [com.example.audio_video_framework_demo.NativeEditor.availableTransitions],
+ * e.g. "dissolve"); [durationUs] is the window width D straddling the boundary
+ * (D/2 each side, no ripple). Duration legality (D ≤ 2·min(A,B), shared-clip fit) is
+ * enforced by [TransitionMath] so a reconcile never trips native validation.
+ */
+data class ClipTransition(
+    val afterClipId: String,
+    val name: String,
+    val durationUs: Long,
+)
+
 data class EditTrack(
     val id: String,
     val kind: TrackKind,
     val clips: List<EditClip> = emptyList(),
+    /** Boundary Transitions on this track, keyed by outgoing clip id (v1: main
+     *  Video track only). Kept legal + orphan-free by [TransitionMath.reconcile]. */
+    val transitions: List<ClipTransition> = emptyList(),
 ) {
     val sortedClips: List<EditClip> get() = clips.sortedBy { it.timelineStartUs }
     val endUs: Long get() = clips.maxOfOrNull { it.timelineEndUs } ?: 0L
+
+    /** The Transition on the boundary after [clipId], if any. */
+    fun transitionAfter(clipId: String): ClipTransition? =
+        transitions.firstOrNull { it.afterClipId == clipId }
 }
 
 /**

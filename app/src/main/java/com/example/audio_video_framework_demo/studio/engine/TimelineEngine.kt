@@ -4,6 +4,7 @@ import android.view.Surface
 import com.example.audio_video_framework_demo.NativeEditor
 import com.example.audio_video_framework_demo.studio.model.EditClip
 import com.example.audio_video_framework_demo.studio.model.EditProject
+import com.example.audio_video_framework_demo.studio.model.EffectCatalog
 import com.example.audio_video_framework_demo.studio.model.TrackKind
 
 /**
@@ -243,7 +244,45 @@ class TimelineEngine {
                 if (!e.addTransition(track.id, idx, tx.durationUs / 1000L, tx.name)) return false
             }
         }
+        // Effect Segments (特效段, 剪映 画面特效, avf ADR-0046 / demo ADR-0009):
+        // each is a global-scope Effect Track span carrying its stable id so the
+        // hot 强度 setter (setEffectSpanParam) can target it later. Emit order =
+        // engine stacking z-order; we chain HIGHEST lane first so the TOP lane
+        // (index 0) is applied LAST and sits on top (demo ADR-0009). sortedBy* is
+        // stable → within one lane, insertion order is preserved. 强度 maps to the
+        // effect's primary GLSL param via EffectCatalog; effects with no adjustable
+        // param (反色) carry the definition defaults.
+        for (seg in project.effectSegments.sortedByDescending { it.laneIndex }) {
+            val param = EffectCatalog.paramFor(seg.effectName, seg.intensity)
+            val effect = if (param != null) {
+                NativeEditor.effectOf(seg.effectName, param.first to floatArrayOf(param.second))
+            } else {
+                NativeEditor.effectOf(seg.effectName)
+            }
+            if (!e.addEffectSpan(
+                    effect = effect,
+                    startMs = seg.startUs / 1000L,
+                    endMs = seg.endUs / 1000L,
+                    spanId = seg.id,
+                )
+            ) return false
+        }
         return true
+    }
+
+    /**
+     * Live 强度 hot-path (avf ADR-0046 / latency-and-hot-update): push one Effect
+     * Segment's primary param straight to the running engine — no reconcile /
+     * rebuild, the next composited frame reflects it. Used while a 强度 slider is
+     * dragged (no undo); the ViewModel folds one undo on release by committing a
+     * [ProjectEdit.SetEffectIntensity]. No-op if the effect has no adjustable
+     * param, or before the timeline is live.
+     */
+    @Synchronized
+    fun setEffectIntensityLive(segmentId: String, effectName: String, intensity: Float): Boolean {
+        val e = editor ?: return false
+        val (key, value) = EffectCatalog.paramFor(effectName, intensity) ?: return false
+        return e.setEffectSpanParam(segmentId, key, floatArrayOf(value))
     }
 
     // Expand a clip's 剪映-style grouped Keyframes into the core's per-channel

@@ -11,6 +11,8 @@ import com.example.audio_video_framework_demo.studio.engine.TimelineEngine
 import com.example.audio_video_framework_demo.studio.model.ClipKeyframe
 import com.example.audio_video_framework_demo.studio.model.EditClip
 import com.example.audio_video_framework_demo.studio.model.EditProject
+import com.example.audio_video_framework_demo.studio.model.EffectCatalog
+import com.example.audio_video_framework_demo.studio.model.EffectSegment
 import com.example.audio_video_framework_demo.studio.model.ProjectEdit
 import com.example.audio_video_framework_demo.studio.model.TrackKind
 import com.example.audio_video_framework_demo.studio.model.apply
@@ -213,6 +215,17 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
             is EditorIntent.ApplyTransitionToAll -> onApplyTransitionToAll(intent.name, intent.durationUs)
             is EditorIntent.SetTransitionDurationLive -> onSetTransitionDurationLive(intent.durationUs)
             is EditorIntent.SetTransitionDurationCommit -> onSetTransitionDurationCommit(intent.durationUs)
+
+            is EditorIntent.AddEffectAtPlayhead -> onAddEffect(intent.effectName)
+            is EditorIntent.SelectEffect -> onSelectEffect(intent.id)
+            is EditorIntent.SetEffectSelected -> onSetEffect(intent.effectName)
+            is EditorIntent.MoveSelectedEffect -> _state.value.selectedEffectId?.let { commit(_state.value.project.apply(ProjectEdit.MoveEffect(it, intent.toStartUs, intent.toLane))) }
+            is EditorIntent.TrimSelectedEffect -> _state.value.selectedEffectId?.let { commit(_state.value.project.apply(ProjectEdit.TrimEffect(it, intent.newStartUs, intent.newDurationUs))) }
+            is EditorIntent.SetEffectIntensityLive -> onSetEffectIntensityLive(intent.intensity)
+            is EditorIntent.SetEffectIntensityCommit -> onSetEffectIntensityCommit(intent.intensity)
+            EditorIntent.DeleteSelectedEffect -> onDeleteEffect()
+            EditorIntent.DuplicateSelectedEffect -> onDuplicateEffect()
+            EditorIntent.SplitSelectedEffect -> onSplitEffect()
             is EditorIntent.SelectTool -> _state.update { it.copy(activeTool = intent.toolId) }
             is EditorIntent.SetZoom -> _state.update { it.copy(pxPerSecond = intent.pxPerSecond.coerceIn(MIN_PPS, MAX_PPS)) }
             is EditorIntent.SetFilmstripView ->
@@ -795,9 +808,10 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
     // --- canvas direct manipulation (ADR-0003) ---------------------------
 
     private fun onSelect(clipId: String?) {
-        // A clip selection and a Transition Boundary selection are mutually
-        // exclusive (剪映: the bottom bar shows one context at a time).
-        _state.update { it.copy(selectedClipId = clipId, selectedBoundaryId = null) }
+        // A clip selection, a Transition Boundary selection, and an Effect Segment
+        // selection are mutually exclusive (剪映: the bottom bar shows one context
+        // at a time).
+        _state.update { it.copy(selectedClipId = clipId, selectedBoundaryId = null, selectedEffectId = null) }
         // 剪映: selecting a clip whose span doesn't cover the playhead seeks into
         // it, so the canvas selection box is always over a visible picture.
         val clip = clipId?.let { _state.value.project.findClip(it) } ?: return
@@ -843,6 +857,7 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
             it.copy(
                 selectedBoundaryId = afterClipId,
                 selectedClipId = null,
+                selectedEffectId = null,
                 // Open the 转场 panel on select; leave the bar as-is on deselect.
                 activeTool = if (afterClipId != null) StudioTools.TRANSITION else it.activeTool,
             )
@@ -932,6 +947,123 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
             // Collapsed to 无: settle the removal via a warm reconcile, no play.
             viewModelScope.launch { reconcileLive() }
         }
+    }
+
+    // --- effect segments (特效段, 剪映 画面特效, avf ADR-0046 / demo ADR-0009) -----
+
+    // Undo base for an in-flight 强度 drag (剪映 live_one_undo): snapshotted on the
+    // first SetEffectIntensityLive, drained by SetEffectIntensityCommit so the whole
+    // slider drag collapses into ONE undo entry. Null = no open gesture.
+    private var effectSessionBase: EditProject? = null
+
+    /** Drop a new Effect Segment at the playhead (default 3s, global scope) and
+     *  select it. One undo + warm reconcile (structural — the span appears live). */
+    private fun onAddEffect(effectName: String) {
+        val def = EffectCatalog.def(effectName) ?: return
+        val id = nextEffectId()
+        val seg = EffectSegment(
+            id = id,
+            effectName = effectName,
+            startUs = _state.value.playheadUs,
+            durationUs = ProjectEdit.EFFECT_DEFAULT_US,
+            intensity = def.defaultIntensity,
+        )
+        commit(_state.value.project.apply(ProjectEdit.AddEffect(seg)))
+        // 剪映: picking from the catalogue DROPS the segment and CLOSES the catalogue
+        // (activeTool = null); the just-added segment is selected, so the bottom bar
+        // switches to its contextual ops (调节 / 替换) and the timeline shows its
+        // selection frame — exactly like a freshly-added clip (demo ADR-0009).
+        _state.update {
+            it.copy(
+                selectedEffectId = id,
+                selectedClipId = null,
+                selectedBoundaryId = null,
+                activeTool = null,
+            )
+        }
+    }
+
+    /** Select an Effect Segment (mutually exclusive with clip / boundary). Like
+     *  selecting a clip, this does NOT auto-open a panel — it swaps the bottom bar
+     *  to the effect ops; any open panel closes. null clears the selection. */
+    private fun onSelectEffect(id: String?) {
+        _state.update {
+            it.copy(
+                selectedEffectId = id,
+                selectedClipId = null,
+                selectedBoundaryId = null,
+                activeTool = if (id != null) null else it.activeTool,
+            )
+        }
+    }
+
+    /** Swap the selected Effect Segment's effect (换特效); 强度 resets to the new
+     *  effect's default so a stale value never applies. One undo + warm reconcile. */
+    private fun onSetEffect(effectName: String) {
+        val id = _state.value.selectedEffectId ?: return
+        val def = EffectCatalog.def(effectName) ?: return
+        commit(_state.value.project.apply(ProjectEdit.SetEffect(id, effectName, def.defaultIntensity)))
+    }
+
+    private fun onDeleteEffect() {
+        val id = _state.value.selectedEffectId ?: return
+        commit(_state.value.project.apply(ProjectEdit.DeleteEffect(id)))
+        _state.update { it.copy(selectedEffectId = null) }
+    }
+
+    /** 特效→复制: contiguous copy after the original, then select the copy (剪映:
+     *  the duplicate becomes the working segment). One undo + reconcile. */
+    private fun onDuplicateEffect() {
+        val id = _state.value.selectedEffectId ?: return
+        if (_state.value.project.findEffectSegment(id) == null) return
+        val newId = nextEffectId()
+        commit(_state.value.project.apply(ProjectEdit.DuplicateEffect(id, newId)))
+        _state.update { it.copy(selectedEffectId = newId) }
+    }
+
+    /** 特效→分割: cut the selected segment at the playhead. No-op (no undo) if the
+     *  playhead isn't strictly inside or a half would fall below the min length —
+     *  applied project == current, so nothing is pushed. */
+    private fun onSplitEffect() {
+        val id = _state.value.selectedEffectId ?: return
+        val cur = _state.value.project
+        if (cur.findEffectSegment(id) == null) return
+        val newId = nextEffectId()
+        val next = cur.apply(ProjectEdit.SplitEffect(id, newId, _state.value.playheadUs))
+        if (next == cur) return   // guard rejected the cut → no-op, no undo
+        commit(next)
+    }
+
+    /** Live 强度 drag (剪映 跟手 + 边滑边生效): no undo, the engine's hot
+     *  setEffectSpanParam streams the value straight to the running Compositor —
+     *  zero reconcile (avf ADR-0046 / latency-and-hot-update). Lazily snapshots the
+     *  pre-gesture project so the matching commit collapses the drag into one undo. */
+    private fun onSetEffectIntensityLive(intensity: Float) {
+        val id = _state.value.selectedEffectId ?: return
+        val seg = _state.value.project.findEffectSegment(id) ?: return
+        if (effectSessionBase == null) effectSessionBase = _state.value.project
+        // Keep the model in sync (no undo, no rebuild) so the slider + a later
+        // rebuild reproduce the value.
+        setProject(_state.value.project.apply(ProjectEdit.SetEffectIntensity(id, intensity)))
+        // 强度 热路径: push straight to native; fall back to a coalescing warm
+        // reconcile only if the span isn't live yet.
+        val pushed = engine.setEffectIntensityLive(id, seg.effectName, intensity)
+        if (!pushed) scheduleLiveReconcile()
+    }
+
+    /** Commit a 强度 drag (slider released): collapse the gesture into ONE undo
+     *  (base → final). The value is already live via the hot path — no rebuild. */
+    private fun onSetEffectIntensityCommit(intensity: Float) {
+        val id = _state.value.selectedEffectId ?: return
+        val base = effectSessionBase ?: _state.value.project
+        effectSessionBase = null
+        val finalProject = _state.value.project.apply(ProjectEdit.SetEffectIntensity(id, intensity))
+        if (base != finalProject) {
+            undoStack.addLast(base)
+            if (undoStack.size > MAX_HISTORY) undoStack.removeFirst()
+            redoStack.clear()
+        }
+        setProject(finalProject)
     }
 
     /** Record an undo entry + set the project WITHOUT scheduling commit()'s debounced
@@ -1110,6 +1242,8 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
                 selectedClipId = it.selectedClipId?.takeIf { id -> p.findClip(id) != null },
                 // Drop a Transition Boundary selection whose outgoing clip is gone.
                 selectedBoundaryId = it.selectedBoundaryId?.takeIf { id -> p.findClip(id) != null },
+                // Drop an Effect Segment selection whose segment is gone.
+                selectedEffectId = it.selectedEffectId?.takeIf { id -> p.findEffectSegment(id) != null },
                 playheadUs = it.playheadUs.coerceIn(0L, p.durationUs.coerceAtLeast(0L)),
             )
         }
@@ -1299,6 +1433,8 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
 
     private fun selected(): EditClip? = _state.value.selectedClip
     private fun nextClipId(): String = "clip-${clipSeq++}"
+    private var effectSeq = 0
+    private fun nextEffectId(): String = "fx-${effectSeq++}"
 
     override fun onCleared() {
         Choreographer.getInstance().removeFrameCallback(frameCallback)

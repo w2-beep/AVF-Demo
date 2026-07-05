@@ -1087,7 +1087,7 @@ JNI_FN(jlong, nativeMeasureText)(JNIEnv* env, jobject, jlong handle,
 JNI_FN(jboolean, nativeAddEffectSpan)(JNIEnv* env, jobject, jlong handle,
                                       jstring jtrackId, jobject jeffect,
                                       jlong startMs, jlong endMs,
-                                      jstring jtargetTrackId) {
+                                      jstring jtargetTrackId, jstring jspanId) {
     auto* h = holder_of(handle);
     if (!h || !jeffect) return JNI_FALSE;
 
@@ -1105,6 +1105,13 @@ JNI_FN(jboolean, nativeAddEffectSpan)(JNIEnv* env, jobject, jlong handle,
         env->ReleaseStringUTFChars(jtargetTrackId, tc);
     }
 
+    std::string span_id;
+    if (jspanId) {
+        const char* sc = env->GetStringUTFChars(jspanId, nullptr);
+        span_id = sc ? sc : "";
+        env->ReleaseStringUTFChars(jspanId, sc);
+    }
+
     avf::EffectInstance effect;
     if (!effect_instance_from_jobject(env, jeffect, effect) ||
         effect.name.empty()) {
@@ -1116,9 +1123,46 @@ JNI_FN(jboolean, nativeAddEffectSpan)(JNIEnv* env, jobject, jlong handle,
         track_id, std::move(effect),
         avf::ClockTime::from_milliseconds(startMs),
         avf::ClockTime::from_milliseconds(endMs),
-        target_track_id);
+        target_track_id, span_id);
     if (!r) {
         LOGE("add_effect_span failed: %s", r.error().message().c_str());
+        return JNI_FALSE;
+    }
+    return JNI_TRUE;
+}
+
+// Hot 强度 setter for one Effect Segment (ADR-0046): overwrite `jkey`'s value on
+// the span named by `jspanId`, live, no rebuild. `jvalue` is a 1..4-float array
+// (float / vec2 / vec3 / vec4 / color), matching EffectInstance's param shape.
+JNI_FN(jboolean, nativeSetEffectSpanParam)(JNIEnv* env, jobject, jlong handle,
+                                           jstring jspanId, jstring jkey,
+                                           jfloatArray jvalue) {
+    auto* h = holder_of(handle);
+    if (!h || !jspanId || !jkey || !jvalue) return JNI_FALSE;
+
+    std::string span_id;
+    { const char* s = env->GetStringUTFChars(jspanId, nullptr);
+      span_id = s ? s : ""; env->ReleaseStringUTFChars(jspanId, s); }
+    std::string key;
+    { const char* s = env->GetStringUTFChars(jkey, nullptr);
+      key = s ? s : ""; env->ReleaseStringUTFChars(jkey, s); }
+
+    const jsize n = env->GetArrayLength(jvalue);
+    if (n < 1 || n > 4) return JNI_FALSE;
+    float buf[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    env->GetFloatArrayRegion(jvalue, 0, n, buf);
+    avf::ParamValue pv;
+    switch (n) {
+        case 1: pv = avf::ParamValue::make_float(buf[0]); break;
+        case 2: pv = avf::ParamValue::make_vec2(buf[0], buf[1]); break;
+        case 3: pv = avf::ParamValue::make_vec3(buf[0], buf[1], buf[2]); break;
+        default: pv = avf::ParamValue::make_vec4(buf[0], buf[1], buf[2], buf[3]);
+                 break;
+    }
+
+    auto r = h->editor->set_effect_span_param(span_id, key, pv);
+    if (!r) {
+        LOGE("set_effect_span_param failed: %s", r.error().message().c_str());
         return JNI_FALSE;
     }
     return JNI_TRUE;

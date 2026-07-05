@@ -45,3 +45,32 @@ Clip. The Transition itself (dissolve, wipe, …) is the engine's concept — it
 authoring / timing model lives in `AVF/CONTEXT.md` + avf ADR-0029/0030; the host
 only owns the boundary, the picked name, and the window length.
 _Avoid_: "transition track" (a Transition is not a track — it lives ON a boundary).
+
+**特效段 (Effect Segment)**:
+The host model of the engine's Effect Segment (`AVF/CONTEXT.md`): a source-less
+timeline block carrying one picked effect over a `[start, duration)` range with a
+stable id, on an Effect Lane given by its `laneIndex`. Added at the playhead
+(default 3s) from the root 特效 tool — NOT a Clip property (unlike the retired
+per-clip placement). Selectable (mutually exclusive with a Clip / Transition
+Boundary), draggable, trimmable, deletable, copy/split-able. Segments overlapping
+in TIME stack on different lanes (auto-laned on add) and can be dragged across
+lanes (长按跨轨); lane order is the engine stacking z-order (top lane on top). Its
+强度 slider drives the engine's hot `set_effect_span_param` (live, no undo; one
+undo folded on release), per `AVF/.cursor/rules/latency-and-hot-update`. See
+ADR-0009 + avf ADR-0046.
+_Avoid_: effect clip / 特效片段 (it is not a Clip — say 特效段 / Effect Segment),
+滤镜 (a colour Clip Effect, not this).
+
+**Effect Lane (特效轨)**:
+A row of Effect Segments below the overlay region (below the main Video track and
+the 贴纸/文字/画中画 band). NOT a `TrackKind` track and NOT in `EditProject.tracks`:
+effects live in the flat `effectSegments` list, each tagged with a `laneIndex`
+(0 = topmost effect row) — the lane is a pure render/layout + z-order concept.
+Multiple lanes (cap `MAX_EFFECT_LANES = 5`) let time-overlapping effects stack on
+separate rows; segments never overlap within one lane (auto-lane placement +
+repack guarantee it). Reuses the overlay-lane drag interaction but its own flat
+model — deliberately NOT an `EditClip` (an Effect Segment has no source, trim, or
+Speed; overloading a Clip would carry dead fields, avf ADR-0010's rejected
+"source-optional clip").
+_Avoid_: overlay lane (that carries picture Clips — 特效轨 carries effects), 特效
+track over-the-mix (audio has no such thing).

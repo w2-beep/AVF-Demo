@@ -13,6 +13,7 @@ import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.calculatePan
 import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -61,6 +62,7 @@ import com.example.audio_video_framework_demo.studio.model.ClipTrimMath
 import com.example.audio_video_framework_demo.studio.model.EditClip
 import com.example.audio_video_framework_demo.studio.model.EditTrack
 import com.example.audio_video_framework_demo.studio.model.TrackKind
+import com.example.audio_video_framework_demo.studio.model.EffectCatalog
 import com.example.audio_video_framework_demo.studio.model.isOverlayLane
 import kotlin.math.roundToInt
 import kotlinx.coroutines.Job
@@ -75,6 +77,10 @@ private val VideoH = 44.dp
 private val TextRowH = 32.dp
 private val HandleW = 18.dp
 private val LaneGap = 6.dp
+
+// Effect Segment block colour (特效轨, 剪映 画面特效): a purple that reads apart from
+// clip/text blocks so the Effect Lane is visually its own lane.
+private val EFFECT_BLOCK_COLOR = Color(0xFF6D45D9)
 // Vertical gap between stacked text lanes — shared by drawing, hit-testing and
 // drop resolution so a finger's Y maps to exactly the lane it's over.
 private const val LANE_GAP_PX = 3f
@@ -90,6 +96,8 @@ private const val MAX_TEXT_LANES = com.example.audio_video_framework_demo.studio
 // 画中画 (ADR-0006) lane cap, independent of text lanes; media drops can mint up
 // to this many Overlay lanes.
 private const val MAX_OVERLAY_LANES = com.example.audio_video_framework_demo.studio.model.EditProject.MAX_OVERLAY_LANES
+// 特效轨 cap (剪映 画面特效, demo ADR-0009): max stacked Effect Lanes.
+private const val MAX_EFFECT_LANES = com.example.audio_video_framework_demo.studio.model.EditProject.MAX_EFFECT_LANES
 // Filmstrip Surface width as a multiple of the viewport. The engine pre-renders
 // this much band CENTRED on the anchor; the host scrolls it (into both margins)
 // with a Compose translation keyed on the live playhead — so seek/playback move
@@ -145,6 +153,18 @@ fun Timeline(
     var dragClipTopPx by remember { mutableStateOf(0f) }   // lifted clip's lane top at lift (screen)
     var trimLeftPx by remember { mutableStateOf(0f) }
     var trimRightPx by remember { mutableStateOf(0f) }
+    // Effect Segment trim accumulators (特效段, 剪映 画面特效). Separate from the clip
+    // ones above (selection is mutually exclusive, but keeping them distinct avoids
+    // any cross-talk). The frame follows the finger live in Compose; the geometry
+    // commits on release as ONE undoable TrimSelectedEffect (demo ADR-0009).
+    var fxTrimLeftPx by remember { mutableStateOf(0f) }
+    var fxTrimRightPx by remember { mutableStateOf(0f) }
+    // Effect Segment body-move accumulators (拖动移动整段). fxMovePx = along the lane
+    // (X), fxMoveY = across lanes (Y, 长按跨轨). Folded into the segment's live
+    // left/top so frame + fill + handles shift together; commit ONE
+    // MoveSelectedEffect (start + lane) on release.
+    var fxMovePx by remember { mutableStateOf(0f) }
+    var fxMoveY by remember { mutableStateOf(0f) }
     // Vertical scroll of the region BELOW the pinned video strip (audio + text
     // overlay lanes). Lets up to MAX_TEXT_LANES lanes live in the fixed-height
     // viewport, reached by a vertical swipe or by auto-scroll while dragging a
@@ -184,7 +204,18 @@ fun Timeline(
     val textCount = overlayLanes.count { it.kind == TrackKind.Text }
     val overlayCount = overlayLanes.count { it.kind == TrackKind.Overlay }
     val newLaneSlots = if (textCount < MAX_TEXT_LANES || overlayCount < MAX_OVERLAY_LANES) 1 else 0
-    val contentH = with(density) { LaneGap.toPx() } + (nLanes + newLaneSlots) * laneStepPx
+    // Effect Lanes (特效轨, 剪映 画面特效): one row PER occupied lane, packed DIRECTLY
+    // below the overlay lanes — no permanent "new overlay lane" gap between them
+    // (that reserve is only meaningful mid-overlay-drag). One extra "drop = new lane"
+    // row while below the cap so a cross-lane effect drag has somewhere to land.
+    val effectRows = state.project.effectLaneCount
+    val effectDropSlot = if (effectRows in 1 until MAX_EFFECT_LANES) 1 else 0
+    // Total scroll height = whichever band reaches lower: overlay lanes + their
+    // new-lane drop reserve, OR overlay lanes + effect lanes + effect drop reserve.
+    val overlayBottomRows = nLanes + newLaneSlots
+    val effectBottomRows = if (effectRows > 0) nLanes + effectRows + effectDropSlot else 0
+    val contentH = with(density) { LaneGap.toPx() } +
+        maxOf(overlayBottomRows, effectBottomRows) * laneStepPx
     val maxScroll = (contentH - viewportH).coerceAtLeast(0f)
     val scrollY = laneScrollPx.coerceIn(0f, maxScroll)
     val maxScrollState = rememberUpdatedState(maxScroll)
@@ -686,10 +717,25 @@ fun Timeline(
                                 }
                                 best
                             }
+                            // A tap on an Effect Lane row selects the Effect Segment on
+                            // THAT lane under the finger (特效段, 剪映 画面特效, 多轨).
+                            val effectHit = run {
+                                if (state.project.effectSegments.isEmpty()) return@run null
+                                val step = textRowPx + LANE_GAP_PX
+                                val effBase = tTop + overlayLanes.size * step
+                                val lane = ((pos.y - effBase) / step).toInt()
+                                if (lane < 0 || lane >= state.project.effectLaneCount) return@run null
+                                val rowTop = effBase + lane * step
+                                if (pos.y !in rowTop..(rowTop + textRowPx)) return@run null
+                                state.project.effectSegmentsOnLane(lane)
+                                    .lastOrNull { tappedUs >= it.startUs && tappedUs < it.endUs }?.id
+                            }
                             if (kfHit != null) {
                                 onIntent(EditorIntent.Seek(kfHit, interactive = false))
                             } else if (boundaryHit != null) {
                                 onIntent(EditorIntent.SelectBoundary(boundaryHit))
+                            } else if (effectHit != null) {
+                                onIntent(EditorIntent.SelectEffect(effectHit))
                             } else {
                                 val hit = hitTest(state.project.tracks, tappedUs, pos.y, videoTop, videoPx, tTop, textRowPx, overlayLanes)
                                 onIntent(EditorIntent.Select(hit?.id))
@@ -799,6 +845,32 @@ fun Timeline(
                         drawSelKeyframes(sel, rowTop, rowH)
                     }
                 }
+                // Effect Lane (特效轨, 剪映 画面特效): each Effect Segment as a labelled
+                // block below the overlay lanes. The selected segment's block follows
+                // the trim handles LIVE (reads fxTrim*Px, same geometry as the white
+                // frame) so the purple fill stretches WITH the finger — never lagging
+                // behind the frame until release (latency-and-hot-update: 实时跟手).
+                if (state.project.effectSegments.isNotEmpty()) {
+                    val step = textRowPx + LANE_GAP_PX
+                    val effBase = textTopScreen + overlayLanes.size * step
+                    val fxMinWpx = com.example.audio_video_framework_demo.studio.model
+                        .ProjectEdit.EFFECT_MIN_US * pxPerUs
+                    for (seg in state.project.effectSegments) {
+                        val live = seg.id == state.selectedEffectId
+                        val lx = usToX(seg.startUs) +
+                            if (live) fxTrimLeftPx + fxMovePx else 0f
+                        val w = (seg.durationUs * pxPerUs +
+                            if (live) fxTrimRightPx - fxTrimLeftPx else 0f)
+                            .coerceAtLeast(fxMinWpx)
+                        // Selected segment follows the finger vertically too (fxMoveY)
+                        // so its fill rides with the cross-lane drag (实时跟手).
+                        val top = effBase + seg.laneIndex * step + if (live) fxMoveY else 0f
+                        drawEffectSegmentBlock(
+                            this, EffectCatalog.label(seg.effectName),
+                            lx, w, top, textRowPx, density,
+                        )
+                    }
+                }
             }
 
             // Fixed center playhead (pinned, on top of everything).
@@ -814,7 +886,17 @@ fun Timeline(
         // following the finger on the Canvas, so handles pinned to its old lane/x
         // would only confuse.
         val sel = state.selectedClip
-        if (sel != null && draggingId == null) {
+        // An overlay-lane clip scrolled UP under the pinned video band must NOT paint
+        // its (unclipped) white frame over the video — hide it once its row top slides
+        // above the scroll viewport. The main Video clip is pinned (row = videoTop),
+        // so it's exempt.
+        val selRowTop = sel?.let {
+            rowOf(it, state.project.trackOf(it.id), videoTop, videoPx, textTopScreen, textRowPx, overlayLanes).first
+        }
+        val selUnderVideo = sel != null &&
+            state.project.trackOf(sel.id)?.kind?.isOverlayLane == true &&
+            (selRowTop ?: 0f) < scrollTopPx
+        if (sel != null && draggingId == null && !selUnderVideo) {
             val track = state.project.trackOf(sel.id)
             val (rowTop, rowH) = rowOf(sel, track, videoTop, videoPx, textTopScreen, textRowPx, overlayLanes)
             val baseLeft = usToX(sel.timelineStartUs)
@@ -944,10 +1026,167 @@ fun Timeline(
                 contentAlignment = Alignment.Center,
             ) { TrimGrip() }
         }
+
+        // --- Selected Effect Segment overlay: selection frame + trim handles ---
+        // 剪映: a selected 特效段 reads exactly like a selected clip — a white frame
+        // with two grip handles on the Effect Lane row. An Effect Segment has no
+        // source, so trim only respects a min duration + non-negative start; the
+        // frame tracks the finger purely in Compose and commits ONE undoable
+        // TrimSelectedEffect on release (demo ADR-0009). Selection is mutually
+        // exclusive with a clip, so this and the clip overlay never coexist.
+        val selFx = state.selectedEffect
+        val fxRestTop = selFx?.let {
+            textTopScreen + (overlayLanes.size + it.laneIndex) * (textRowPx + LANE_GAP_PX)
+        }
+        // Same rule as clips: don't paint the effect frame over the pinned video band
+        // when its lane has scrolled up under it.
+        val fxUnderVideo = selFx != null && (fxRestTop ?: 0f) < scrollTopPx
+        if (selFx != null && draggingId == null && !fxUnderVideo) {
+            val fxStep = textRowPx + LANE_GAP_PX
+            val fxBase = textTopScreen + overlayLanes.size * fxStep
+            // Fold the cross-lane drag (fxMoveY) into the row top so the frame,
+            // body and handles all ride vertically with the finger (实时跟手).
+            val effTop = fxBase + selFx.laneIndex * fxStep + fxMoveY
+            val handleWpx = with(density) { HandleW.toPx() }
+            val rowHdp = with(density) { textRowPx.toDp() }
+            val minWpx = com.example.audio_video_framework_demo.studio.model
+                .ProjectEdit.EFFECT_MIN_US * pxPerUs
+            val baseLeft = usToX(selFx.startUs)
+            val baseW = selFx.durationUs * pxPerUs
+            val startPx = selFx.startUs * pxPerUs      // headroom to drag the left edge to 0
+
+            // fxMovePx shifts the WHOLE segment (body-move); fxTrim*Px stretch one
+            // edge. Only one gesture is live at a time, so folding move into `left`
+            // moves frame + handles + fill together.
+            val left = baseLeft + fxTrimLeftPx + fxMovePx
+            val width = (baseW + fxTrimRightPx - fxTrimLeftPx).coerceAtLeast(minWpx)
+            val sealPx = with(density) { 2.dp.toPx() }
+            val selLeft = left - handleWpx + sealPx
+            val selWidth = width + 2f * (handleWpx - sealPx)
+            val cornerR = 2.dp
+            val frameShape = RoundedCornerShape(cornerR)
+            val leftHandleShape = RoundedCornerShape(topStart = cornerR, bottomStart = cornerR)
+            val rightHandleShape = RoundedCornerShape(topEnd = cornerR, bottomEnd = cornerR)
+            val fxKey = arrayOf<Any?>(selFx.id, pps, selFx.startUs, selFx.durationUs, selFx.laneIndex)
+
+            Box(
+                Modifier
+                    .offset { IntOffset(selLeft.roundToInt(), effTop.roundToInt()) }
+                    .size(with(density) { selWidth.toDp() }, rowHdp)
+                    .border(2.dp, StudioColors.SelectionBorder, frameShape),
+            )
+
+            // Body-move: LONG-PRESS then drag the segment interior to reposition it
+            // along the lane (X, 拖动整段) AND across lanes (Y, 长按跨轨移动) — unified
+            // with clip move (haptic "pop" on lift, then follow the finger). A quick
+            // drag isn't consumed → falls through to the Canvas arbiter as a scrub,
+            // exactly like dragging over a clip. Composed BEFORE the handles so a grab
+            // on an edge trims rather than moves. Frame + fill follow via
+            // fxMovePx/fxMoveY; commit start + lane on release.
+            val fxLaneCount = state.project.effectLaneCount
+            Box(
+                Modifier
+                    .offset { IntOffset(left.roundToInt(), effTop.roundToInt()) }
+                    .size(with(density) { width.toDp() }, rowHdp)
+                    .pointerInput(keys = fxKey) {
+                        detectDragGesturesAfterLongPress(
+                            onDragStart = {
+                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                            },
+                            onDragEnd = {
+                                if (pxPerUs > 0f) {
+                                    val toStart = selFx.startUs + (fxMovePx / pxPerUs).toLong()
+                                    // Resolve the target lane from the frame's final top:
+                                    // nearest row, allowing one new lane below the stack.
+                                    val finalTop = fxBase + selFx.laneIndex * fxStep + fxMoveY
+                                    val toLane = ((finalTop - fxBase) / fxStep)
+                                        .roundToInt().coerceIn(0, fxLaneCount)
+                                    onIntent(EditorIntent.MoveSelectedEffect(toStart, toLane))
+                                }
+                                fxMovePx = 0f
+                                fxMoveY = 0f
+                            },
+                            onDragCancel = {
+                                fxMovePx = 0f
+                                fxMoveY = 0f
+                            },
+                            onDrag = { change, drag ->
+                                change.consume()
+                                fxMovePx = (fxMovePx + drag.x).coerceAtLeast(-startPx)
+                                fxMoveY += drag.y
+                            },
+                        )
+                    },
+            )
+
+            // Left handle: shrink (start↑, dur↓) up to min width; extend (start↓,
+            // dur↑) down to the timeline origin (start = 0).
+            Box(
+                Modifier
+                    .offset { IntOffset(selLeft.roundToInt(), effTop.roundToInt()) }
+                    .size(HandleW, rowHdp)
+                    .clip(leftHandleShape)
+                    .background(StudioColors.SelectionBorder)
+                    .pointerInput(keys = fxKey) {
+                        detectDragGestures(
+                            onDragEnd = {
+                                commitEffectTrim(selFx, fxTrimLeftPx, pxPerUs, left = true, onIntent)
+                                fxTrimLeftPx = 0f
+                            },
+                            onDrag = { change, drag ->
+                                change.consume()
+                                fxTrimLeftPx = (fxTrimLeftPx + drag.x)
+                                    .coerceIn(-startPx, baseW - minWpx)
+                            },
+                        )
+                    },
+                contentAlignment = Alignment.Center,
+            ) { TrimGrip() }
+
+            // Right handle: shrink (dur↓) to min width; extend (dur↑) freely (an
+            // effect has no source end to stop at, unlike a clip).
+            Box(
+                Modifier
+                    .offset { IntOffset((left + width - sealPx).roundToInt(), effTop.roundToInt()) }
+                    .size(HandleW, rowHdp)
+                    .clip(rightHandleShape)
+                    .background(StudioColors.SelectionBorder)
+                    .pointerInput(keys = fxKey) {
+                        detectDragGestures(
+                            onDragEnd = {
+                                commitEffectTrim(selFx, fxTrimRightPx, pxPerUs, left = false, onIntent)
+                                fxTrimRightPx = 0f
+                            },
+                            onDrag = { change, drag ->
+                                change.consume()
+                                fxTrimRightPx = (fxTrimRightPx + drag.x)
+                                    .coerceAtLeast(-(baseW - minWpx))
+                            },
+                        )
+                    },
+                contentAlignment = Alignment.Center,
+            ) { TrimGrip() }
+        }
     }
 }
 
 // --- gesture commit helpers ------------------------------------------------
+
+// Commit an Effect Segment trim drag (剪映 特效段裁剪): map the accumulated pixel
+// delta on one edge back to a new [start, duration) and fire ONE undoable
+// TrimSelectedEffect. ProjectEdit.TrimEffect re-clamps (start ≥ 0, min duration),
+// so this only needs the raw arithmetic. Dragging the LEFT edge moves start and
+// duration together; the RIGHT edge moves duration only.
+private fun commitEffectTrim(
+    seg: com.example.audio_video_framework_demo.studio.model.EffectSegment,
+    dxPx: Float, pxPerUs: Float, left: Boolean, onIntent: (EditorIntent) -> Unit,
+) {
+    if (pxPerUs <= 0f) return
+    val dUs = (dxPx / pxPerUs).toLong()
+    val newStart = if (left) seg.startUs + dUs else seg.startUs
+    val newDur = if (left) seg.durationUs - dUs else seg.durationUs + dUs
+    onIntent(EditorIntent.TrimSelectedEffect(newStartUs = newStart, newDurationUs = newDur))
+}
 
 /**
  * Wrap [ClipTrimMath.preview] as the engine intent that makes the Filmstrip band
@@ -1116,6 +1355,28 @@ private fun drawTextClipBlock(
     if (leftX + widthPx < 0f || leftX > size.width) return@with
     drawRoundRectCompat(StudioColors.TrackText, leftX, top, widthPx, heightPx, 6f)
     // Selection frame is a live composable overlay (see the trim-handle block).
+}
+
+// An Effect Segment block on the Effect Lane (特效轨, 剪映 画面特效): a purple
+// rounded pill carrying the effect's Chinese label. Selection is shown by the
+// white trim-handle frame overlay (like a clip), NOT an inline ring here.
+private fun drawEffectSegmentBlock(
+    scope: DrawScope, label: String, leftX: Float, widthPx: Float,
+    top: Float, heightPx: Float, density: Density,
+) = with(scope) {
+    if (leftX + widthPx < 0f || leftX > size.width) return@with
+    drawRoundRectCompat(EFFECT_BLOCK_COLOR, leftX, top, widthPx, heightPx, 6f)
+    if (widthPx > 26f) {
+        val paint = Paint().apply {
+            color = Color.White.toArgb()
+            textSize = with(density) { 11.dp.toPx() }
+            isAntiAlias = true
+        }
+        val ty = top + heightPx / 2f + with(density) { 4.dp.toPx() }
+        drawContext.canvas.nativeCanvas.drawText(
+            label, (leftX + 8f).coerceAtLeast(4f), ty, paint,
+        )
+    }
 }
 
 private fun drawKeyframeDiamond(scope: DrawScope, cx: Float, cy: Float, filled: Boolean) = with(scope) {

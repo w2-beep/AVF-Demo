@@ -377,11 +377,25 @@ class NativeEditor {
         endMs: Long,
         trackId: String = "fx-0",
         targetTrackId: String = "",
+        spanId: String = "",
     ): Boolean {
         check(handle != 0L) { "editor already released" }
         return nativeAddEffectSpan(
-            handle, trackId, effect, startMs, endMs, targetTrackId,
+            handle, trackId, effect, startMs, endMs, targetTrackId, spanId,
         )
+    }
+
+    /**
+     * Hot 强度 setter for the Effect Segment [spanId] (avf ADR-0046): overwrite
+     * one GLSL param [key] (e.g. "u_intensity") with [value] (1..4 floats) LIVE —
+     * no reconcile/rebuild, the next composited frame reflects it (the
+     * setClipTransform hot-path). Drive it from a slider under the
+     * latency-and-hot-update rule: stream on drag (no undo), and let the host
+     * model fold one undo on release. Returns false if no span with that id.
+     */
+    fun setEffectSpanParam(spanId: String, key: String, value: FloatArray): Boolean {
+        check(handle != 0L) { "editor already released" }
+        return nativeSetEffectSpanParam(handle, spanId, key, value)
     }
 
     /**
@@ -710,7 +724,10 @@ class NativeEditor {
     ): Boolean
     private external fun nativeAddEffectSpan(
         handle: Long, trackId: String, effect: EffectInstance,
-        startMs: Long, endMs: Long, targetTrackId: String,
+        startMs: Long, endMs: Long, targetTrackId: String, spanId: String,
+    ): Boolean
+    private external fun nativeSetEffectSpanParam(
+        handle: Long, spanId: String, key: String, value: FloatArray,
     ): Boolean
     private external fun nativeSetTransitionDuration(
         handle: Long, trackId: String, afterClipIndex: Int, durationMs: Long,

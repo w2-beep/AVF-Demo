@@ -239,6 +239,38 @@ data class ClipTransition(
     val durationUs: Long,
 )
 
+/**
+ * An Effect Segment (特效段, CONTEXT.md — the host model of the engine's Effect
+ * Segment): a source-less timeline block carrying one picked 特效 over a
+ * `[startUs, startUs+durationUs)` range with a stable [id], applied at global
+ * scope. NOT a Clip (no source / trim / Speed) — the 剪映 特效 lives on its own
+ * Effect Lane, independent of any clip. [intensity] is the normalised 强度 slider
+ * value [0,1]; [EffectCatalog] maps it to the effect's primary GLSL param at
+ * engine time and drives the hot `setEffectSpanParam` path (avf ADR-0046).
+ *
+ * [laneIndex] is the Effect Lane this segment sits on (0 = topmost effect row).
+ * Multiple lanes let effects that overlap in TIME stack visibly on separate rows
+ * and be dragged across lanes (剪映 特效轨). Lane order IS the engine stacking
+ * z-order: the top lane (index 0) is applied LAST in the shader chain, so it sits
+ * on top of lower lanes (see [TimelineEngine] emit order + demo ADR-0009). Within
+ * one lane, segments never overlap (they'd hide each other) — the reducer's
+ * auto-lane placement guarantees that.
+ */
+data class EffectSegment(
+    val id: String,
+    val effectName: String,
+    val startUs: Long,
+    val durationUs: Long,
+    val intensity: Float = 1f,
+    val laneIndex: Int = 0,
+) {
+    val endUs: Long get() = startUs + durationUs
+
+    /** Two segments overlap in time iff their `[start,end)` ranges intersect. */
+    fun overlapsTime(other: EffectSegment): Boolean =
+        startUs < other.endUs && other.startUs < endUs
+}
+
 data class EditTrack(
     val id: String,
     val kind: TrackKind,
@@ -261,6 +293,11 @@ data class EditTrack(
  */
 data class EditProject(
     val tracks: List<EditTrack> = emptyList(),
+    /** Effect Segments (特效段, 剪映 画面特效) on the Effect Lanes — a flat list
+     *  tagged by [EffectSegment.laneIndex]. Segments overlapping in time live on
+     *  different lanes and stack; lane order = engine z-order (top lane on top,
+     *  see [TimelineEngine]). Global scope; free X placement per lane. */
+    val effectSegments: List<EffectSegment> = emptyList(),
     val projectFps: Int = 30,
     val projectWidth: Int = 720,
     val projectHeight: Int = 1280,
@@ -268,7 +305,36 @@ data class EditProject(
     val durationUs: Long
         get() = tracks.maxOfOrNull { it.endUs } ?: 0L
 
-    val isEmpty: Boolean get() = tracks.all { it.clips.isEmpty() }
+    val isEmpty: Boolean get() = tracks.all { it.clips.isEmpty() } && effectSegments.isEmpty()
+
+    fun findEffectSegment(id: String): EffectSegment? =
+        effectSegments.firstOrNull { it.id == id }
+
+    /** Number of Effect Lanes to render: one row per occupied lane, contiguous
+     *  from 0. Empty → 0 rows (the Effect Lane band collapses). Uses max index+1
+     *  so a gap left by a delete still shows its (now-empty) row until re-packed. */
+    val effectLaneCount: Int
+        get() = (effectSegments.maxOfOrNull { it.laneIndex } ?: -1) + 1
+
+    fun effectSegmentsOnLane(lane: Int): List<EffectSegment> =
+        effectSegments.filter { it.laneIndex == lane }
+
+    /** Lowest lane index whose segments don't overlap [startUs,endUs) in time
+     *  (剪映 auto-stack on add / cross-lane move). [excludeId] ignores the segment
+     *  being moved. Returns a NEW lane index (== current count, capped at
+     *  [MAX_EFFECT_LANES]-1) when every existing lane is occupied at that time. */
+    fun lowestFreeEffectLane(startUs: Long, endUs: Long, excludeId: String? = null): Int {
+        val probe = EffectSegment("", "", startUs, (endUs - startUs).coerceAtLeast(1L))
+        var lane = 0
+        while (lane < MAX_EFFECT_LANES) {
+            val clash = effectSegments.any {
+                it.laneIndex == lane && it.id != excludeId && it.overlapsTime(probe)
+            }
+            if (!clash) return lane
+            lane++
+        }
+        return MAX_EFFECT_LANES - 1   // all full → pile onto the last lane
+    }
 
     val mainVideoTrack: EditTrack?
         get() = tracks.firstOrNull { it.kind == TrackKind.Video }
@@ -296,5 +362,9 @@ data class EditProject(
          *  PiP video tracks within the device's hardware decoder budget. Image
          *  PiP uses the Image Pass (no decoder) and is not bound by this. */
         const val MAX_OVERLAY_LANES = 3
+        /** 特效轨 cap (剪映 画面特效). Effects are GL shader passes chained per frame;
+         *  cap the number of concurrently-stacked lanes to keep the per-frame
+         *  fragment cost bounded. */
+        const val MAX_EFFECT_LANES = 5
     }
 }

@@ -69,6 +69,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import com.example.audio_video_framework_demo.NativeEditor
 import com.example.audio_video_framework_demo.studio.EditorIntent
 import com.example.audio_video_framework_demo.studio.StudioUiState
+import com.example.audio_video_framework_demo.studio.model.EffectCatalog
 import com.example.audio_video_framework_demo.studio.model.TransitionMath
 
 @Composable
@@ -369,6 +370,7 @@ private fun BottomToolbar(state: StudioUiState, onIntent: (EditorIntent) -> Unit
         // an empty selection shows the root add/project menu.
         val sel = state.selectedClip
         val tools = when {
+            state.selectedEffect != null -> StudioTools.effectClipTools
             sel == null -> StudioTools.root
             sel.isText -> StudioTools.textClipTools
             else -> StudioTools.videoClipTools
@@ -458,7 +460,10 @@ private fun BoxScope.ToolOverlay(
             StudioTools.PIP -> PipPanel(onAddPipClick)
             StudioTools.SPEED -> SpeedPanel(state, onIntent)
             StudioTools.TRANSITION -> TransitionPanel(state, onIntent)
-            StudioTools.EFFECT, StudioTools.RATIO -> PlaceholderPanel(toolId)
+            StudioTools.EFFECT -> EffectCatalogPanel(state, onIntent, replacing = false)
+            StudioTools.EFFECT_REPLACE -> EffectCatalogPanel(state, onIntent, replacing = true)
+            StudioTools.EFFECT_ADJUST -> EffectAdjustPanel(state, onIntent)
+            StudioTools.RATIO -> PlaceholderPanel(toolId)
         }
     }
 }
@@ -766,6 +771,101 @@ private fun TransitionOption(
             color = if (selected) StudioColors.Accent else StudioColors.OnSurface,
             fontSize = 12.sp,
         )
+    }
+}
+
+/**
+ * 特效目录 (剪映 画面特效, avf ADR-0046 / demo ADR-0009). A source-less Effect
+ * Segment is placed on the Effect Lane from here — NOT a per-clip property.
+ *  - [replacing] == false (root 特效 tool): tapping a tile DROPS a 3s segment at
+ *    the playhead, selects it, and closes this catalogue.
+ *  - [replacing] == true (selected segment → 替换): tapping a tile swaps the
+ *    selected segment's effect in place (强度 resets to the new effect's default).
+ */
+@Composable
+private fun EffectCatalogPanel(
+    state: StudioUiState,
+    onIntent: (EditorIntent) -> Unit,
+    replacing: Boolean,
+) {
+    PanelContainer {
+        val currentName = if (replacing) state.selectedEffect?.effectName else null
+        EffectCatalog.all.chunked(4).forEach { row ->
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                row.forEach { def ->
+                    TransitionOption(
+                        label = def.label,
+                        selected = def.name == currentName,
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        if (replacing) {
+                            onIntent(EditorIntent.SetEffectSelected(def.name))
+                        } else {
+                            onIntent(EditorIntent.AddEffectAtPlayhead(def.name))
+                        }
+                    }
+                }
+                repeat(4 - row.size) { Spacer(Modifier.weight(1f)) }
+            }
+            Spacer(Modifier.height(8.dp))
+        }
+        if (!replacing) {
+            Spacer(Modifier.height(4.dp))
+            Text(
+                "点一个特效，会在播放头处添加一个 3 秒特效段",
+                color = StudioColors.OnSurfaceMuted, fontSize = 13.sp,
+            )
+        }
+    }
+}
+
+/**
+ * 特效调节 (剪映 特效→调节). Shown for a SELECTED Effect Segment: a 强度 slider
+ * (live via the engine's hot setter, one undo folded on release, avf ADR-0046)
+ * plus 删除/复制 — mirroring the 剪辑 panel's per-clip ops. Effects with no
+ * adjustable primary param (反色) show just the ops.
+ */
+@Composable
+private fun EffectAdjustPanel(state: StudioUiState, onIntent: (EditorIntent) -> Unit) {
+    val selected = state.selectedEffect ?: return
+    PanelContainer {
+        val primary = EffectCatalog.def(selected.effectName)?.primary
+        if (primary != null) {
+            var intensity by remember(state.selectedEffectId, selected.effectName) {
+                mutableStateOf(selected.intensity)
+            }
+            Text(
+                "强度 ${(intensity * 100).toInt()}%",
+                color = StudioColors.OnSurface, fontSize = 14.sp,
+            )
+            androidx.compose.material3.Slider(
+                value = intensity.coerceIn(0f, 1f),
+                onValueChange = {
+                    intensity = it
+                    onIntent(EditorIntent.SetEffectIntensityLive(it))
+                },
+                valueRange = 0f..1f,
+                onValueChangeFinished = {
+                    onIntent(EditorIntent.SetEffectIntensityCommit(intensity))
+                },
+            )
+        } else {
+            Text(
+                "「${EffectCatalog.label(selected.effectName)}」没有可调强度",
+                color = StudioColors.OnSurfaceMuted, fontSize = 13.sp,
+            )
+        }
+        Spacer(Modifier.height(12.dp))
+        // Clip-parity ops (分割/复制/删除), reusing PanelAction exactly like the
+        // 剪辑 (EditPanel) tool — demo ADR-0009 "clip 式块基本操作要高复用".
+        Row(
+            Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceEvenly,
+        ) {
+            PanelAction(Icons.Filled.ContentCut, "分割") { onIntent(EditorIntent.SplitSelectedEffect) }
+            PanelAction(Icons.Filled.ContentCopy, "复制") { onIntent(EditorIntent.DuplicateSelectedEffect) }
+            PanelAction(Icons.Filled.Delete, "删除") { onIntent(EditorIntent.DeleteSelectedEffect) }
+        }
     }
 }
 

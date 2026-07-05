@@ -30,6 +30,9 @@ data class StudioUiState(
      *  outgoing clip id. Drives the 转场 panel; mutually exclusive with a clip
      *  selection. null = no boundary selected. */
     val selectedBoundaryId: String? = null,
+    /** Selected Effect Segment (特效段, 剪映 画面特效) id. Drives the 特效 panel;
+     *  mutually exclusive with a clip / boundary selection. null = none. */
+    val selectedEffectId: String? = null,
     val playheadUs: Long = 0L,
     val durationUs: Long = 0L,
     val isPlaying: Boolean = false,
@@ -55,6 +58,8 @@ data class StudioUiState(
      *  shows 无 / lets the user add one). */
     val selectedBoundaryTransition
         get() = selectedBoundaryId?.let { project.mainVideoTrack?.transitionAfter(it) }
+    /** The selected Effect Segment, if any (drives the 特效 panel). */
+    val selectedEffect get() = selectedEffectId?.let { project.findEffectSegment(it) }
     val hasContent: Boolean get() = !project.isEmpty
 }
 
@@ -172,6 +177,38 @@ sealed interface EditorIntent {
     /** Commit a transition-duration drag (slider released): collapse the gesture
      *  into ONE undo (base→final), persist, then play the window once (剪映 松手播一遍). */
     data class SetTransitionDurationCommit(val durationUs: Long) : EditorIntent
+
+    // --- effect segments (特效段, 剪映 画面特效, avf ADR-0046 / demo ADR-0009) ---
+    /** Drop a new Effect Segment for [effectName] at the playhead (default 3s),
+     *  global scope; auto-selects it and opens the 特效 panel. One undo + reconcile. */
+    data class AddEffectAtPlayhead(val effectName: String) : EditorIntent
+    /** Select the Effect Segment [id] (null clears); opens the 特效 panel and
+     *  clears any clip / boundary selection (mutually exclusive). */
+    data class SelectEffect(val id: String?) : EditorIntent
+    /** Swap the selected Effect Segment's effect (换特效); resets 强度 to the new
+     *  effect's default. One tap = one undo + warm reconcile. */
+    data class SetEffectSelected(val effectName: String) : EditorIntent
+    /** Move the selected Effect Segment to an absolute timeline start. */
+    /** Move the selected Effect Segment to [toStartUs] on Effect Lane [toLane]
+     *  (剪映 拖动 / 长按跨轨移动). One undo + reconcile. */
+    data class MoveSelectedEffect(val toStartUs: Long, val toLane: Int) : EditorIntent
+    /** Re-trim the selected Effect Segment (drag either edge). */
+    data class TrimSelectedEffect(val newStartUs: Long, val newDurationUs: Long) : EditorIntent
+    /** Live 强度 drag (剪映 跟手): no undo, the engine's hot setEffectSpanParam
+     *  streams the value per move (avf ADR-0046). Snapshots the pre-drag project on
+     *  the first Live; closed by [SetEffectIntensityCommit]. */
+    data class SetEffectIntensityLive(val intensity: Float) : EditorIntent
+    /** Commit a 强度 drag (slider released): collapse the gesture into ONE undo
+     *  (base → final). The value is already live via the hot path — no rebuild. */
+    data class SetEffectIntensityCommit(val intensity: Float) : EditorIntent
+    /** Delete the selected Effect Segment (特效→删除). */
+    object DeleteSelectedEffect : EditorIntent
+    /** Duplicate the selected Effect Segment (特效→复制): contiguous copy after it,
+     *  which becomes the new selection. One undo + reconcile. */
+    object DuplicateSelectedEffect : EditorIntent
+    /** Split the selected Effect Segment at the playhead (特效→分割). No-op if the
+     *  playhead isn't strictly inside or a half would be below the min length. */
+    object SplitSelectedEffect : EditorIntent
 
     // --- selection / ui-only ---
     data class Select(val clipId: String?) : EditorIntent

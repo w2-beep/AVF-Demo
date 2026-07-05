@@ -132,6 +132,54 @@ sealed interface ProjectEdit {
 
     /** Remove the boundary Transition after [afterClipId] on [trackId] (转场→无). */
     data class RemoveTransition(val trackId: String, val afterClipId: String) : ProjectEdit
+
+    // --- Effect Segments (特效段, 剪映 画面特效, avf ADR-0046 / demo ADR-0009) ------
+
+    /** Add an Effect Segment. 剪映 auto-stack: the reducer places it on the lowest
+     *  Effect Lane that is free at its `[start,end)` time (a new lane if all are
+     *  occupied, capped at [EditProject.MAX_EFFECT_LANES]) — so a new effect never
+     *  hides one already at the playhead. The incoming [segment].laneIndex is
+     *  ignored. Placed at [segment].startUs with its own duration. */
+    data class AddEffect(val segment: EffectSegment) : ProjectEdit
+
+    /** Move an Effect Segment to an absolute timeline start ([toStartUs], clamped
+     *  ≥ 0) and Effect Lane ([toLane], 剪映 长按跨轨移动). [toLane] is clamped to
+     *  `0..min(laneCount, MAX_EFFECT_LANES-1)` so a drag can mint at most one new
+     *  lane; emptied lanes are re-packed away. Lane order = engine z-order. */
+    data class MoveEffect(val id: String, val toStartUs: Long, val toLane: Int) : ProjectEdit
+
+    /** Re-trim an Effect Segment (drag either edge). [newStartUs] clamped ≥ 0,
+     *  duration clamped ≥ [EFFECT_MIN_US]. */
+    data class TrimEffect(val id: String, val newStartUs: Long, val newDurationUs: Long) : ProjectEdit
+
+    /** Swap an Effect Segment's effect (换特效); resets 强度 to the new effect's
+     *  default so a nonsensical carried-over value never applies. */
+    data class SetEffect(val id: String, val effectName: String, val intensity: Float) : ProjectEdit
+
+    /** Commit an Effect Segment's 强度 (松手时折一个 undo; the live drag went
+     *  through the engine's hot setter, not this reducer). */
+    data class SetEffectIntensity(val id: String, val intensity: Float) : ProjectEdit
+
+    /** Remove an Effect Segment (特效→删除). */
+    data class DeleteEffect(val id: String) : ProjectEdit
+
+    /** Duplicate an Effect Segment (特效→复制): same effect/强度/时长, placed
+     *  contiguously right after the original ([newId] minted by the caller — the
+     *  reducer stays pure). Overlaps are allowed, so it always lands. */
+    data class DuplicateEffect(val id: String, val newId: String) : ProjectEdit
+
+    /** Split an Effect Segment at [atUs] (特效→分割): the original keeps
+     *  `[start, atUs)`, a new segment ([newId]) takes `[atUs, end)` with the same
+     *  effect + 强度. No-op unless the cut is strictly inside AND both halves are
+     *  ≥ [EFFECT_MIN_US] (mirrors the clip split's min-length guard). */
+    data class SplitEffect(val id: String, val newId: String, val atUs: Long) : ProjectEdit
+
+    companion object {
+        /** Minimum Effect Segment length (剪映 lower bound), 0.5s. */
+        const val EFFECT_MIN_US = 500_000L
+        /** Default Effect Segment length when dropped at the playhead, 3s. */
+        const val EFFECT_DEFAULT_US = 3_000_000L
+    }
 }
 
 fun EditProject.apply(edit: ProjectEdit): EditProject = when (edit) {
@@ -153,6 +201,14 @@ fun EditProject.apply(edit: ProjectEdit): EditProject = when (edit) {
     is ProjectEdit.Freeze -> applyFreeze(edit)
     is ProjectEdit.AddTransition -> applyAddTransition(edit)
     is ProjectEdit.RemoveTransition -> applyRemoveTransition(edit)
+    is ProjectEdit.AddEffect -> applyAddEffect(edit)
+    is ProjectEdit.MoveEffect -> applyMoveEffect(edit)
+    is ProjectEdit.TrimEffect -> applyTrimEffect(edit)
+    is ProjectEdit.SetEffect -> applySetEffect(edit)
+    is ProjectEdit.SetEffectIntensity -> applySetEffectIntensity(edit)
+    is ProjectEdit.DeleteEffect -> applyDeleteEffect(edit)
+    is ProjectEdit.DuplicateEffect -> applyDuplicateEffect(edit)
+    is ProjectEdit.SplitEffect -> applySplitEffect(edit)
 }
 
 // --- helpers ---------------------------------------------------------------
@@ -491,4 +547,102 @@ private fun EditProject.applyRemoveTransition(edit: ProjectEdit.RemoveTransition
     val remaining = track.transitions.filterNot { it.afterClipId == edit.afterClipId }
     if (remaining.size == track.transitions.size) return this
     return replaceTrack(track.copy(transitions = remaining))
+}
+
+// --- Effect Segments (特效段, avf ADR-0046 / demo ADR-0009) ---------------------
+
+private fun EditProject.applyAddEffect(edit: ProjectEdit.AddEffect): EditProject {
+    val start = edit.segment.startUs.coerceAtLeast(0L)
+    val dur = edit.segment.durationUs.coerceAtLeast(ProjectEdit.EFFECT_MIN_US)
+    // 剪映 auto-stack: lowest lane free at this time (a new lane if all busy).
+    val lane = lowestFreeEffectLane(start, start + dur)
+    val seg = edit.segment.copy(
+        startUs = start,
+        durationUs = dur,
+        intensity = edit.segment.intensity.coerceIn(0f, 1f),
+        laneIndex = lane,
+    )
+    return copy(effectSegments = effectSegments + seg)
+}
+
+private fun EditProject.applyMoveEffect(edit: ProjectEdit.MoveEffect): EditProject {
+    if (findEffectSegment(edit.id) == null) return this
+    // Allow minting at most one new lane below the current stack (capped).
+    val maxLane = minOf(effectLaneCount, EditProject.MAX_EFFECT_LANES - 1)
+    val lane = edit.toLane.coerceIn(0, maxLane)
+    val moved = copy(effectSegments = effectSegments.map {
+        if (it.id == edit.id) it.copy(startUs = edit.toStartUs.coerceAtLeast(0L), laneIndex = lane) else it
+    })
+    return moved.repackEffectLanes()
+}
+
+/** Compact Effect Lane indices so occupied lanes are contiguous from 0, in their
+ *  existing top-to-bottom order (剪映 removes an emptied 特效轨). Preserves z-order;
+ *  only drops fully-empty lanes left by a delete / cross-lane move. */
+private fun EditProject.repackEffectLanes(): EditProject {
+    val occupied = effectSegments.map { it.laneIndex }.distinct().sorted()
+    val remap = occupied.withIndex().associate { (newIdx, old) -> old to newIdx }
+    if (occupied.withIndex().all { (i, old) -> i == old }) return this   // already tight
+    return copy(effectSegments = effectSegments.map { it.copy(laneIndex = remap.getValue(it.laneIndex)) })
+}
+
+private fun EditProject.applyTrimEffect(edit: ProjectEdit.TrimEffect): EditProject {
+    if (findEffectSegment(edit.id) == null) return this
+    val start = edit.newStartUs.coerceAtLeast(0L)
+    val dur = edit.newDurationUs.coerceAtLeast(ProjectEdit.EFFECT_MIN_US)
+    return copy(effectSegments = effectSegments.map {
+        if (it.id == edit.id) it.copy(startUs = start, durationUs = dur) else it
+    })
+}
+
+private fun EditProject.applySetEffect(edit: ProjectEdit.SetEffect): EditProject {
+    if (findEffectSegment(edit.id) == null) return this
+    return copy(effectSegments = effectSegments.map {
+        if (it.id == edit.id) {
+            it.copy(effectName = edit.effectName, intensity = edit.intensity.coerceIn(0f, 1f))
+        } else {
+            it
+        }
+    })
+}
+
+private fun EditProject.applySetEffectIntensity(edit: ProjectEdit.SetEffectIntensity): EditProject {
+    if (findEffectSegment(edit.id) == null) return this
+    return copy(effectSegments = effectSegments.map {
+        if (it.id == edit.id) it.copy(intensity = edit.intensity.coerceIn(0f, 1f)) else it
+    })
+}
+
+private fun EditProject.applyDeleteEffect(edit: ProjectEdit.DeleteEffect): EditProject {
+    val remaining = effectSegments.filterNot { it.id == edit.id }
+    if (remaining.size == effectSegments.size) return this
+    return copy(effectSegments = remaining).repackEffectLanes()
+}
+
+private fun EditProject.applyDuplicateEffect(edit: ProjectEdit.DuplicateEffect): EditProject {
+    val src = findEffectSegment(edit.id) ?: return this
+    // Contiguous copy right after the original, auto-laned so it never hides an
+    // existing segment (starts at src.end → src's own lane is usually free).
+    val start = src.endUs
+    val lane = lowestFreeEffectLane(start, start + src.durationUs)
+    val dup = src.copy(id = edit.newId, startUs = start, laneIndex = lane)
+    return copy(effectSegments = effectSegments + dup)
+}
+
+private fun EditProject.applySplitEffect(edit: ProjectEdit.SplitEffect): EditProject {
+    val src = findEffectSegment(edit.id) ?: return this
+    // The cut must be strictly inside and leave both halves ≥ the min length.
+    if (edit.atUs <= src.startUs || edit.atUs >= src.endUs) return this
+    if (edit.atUs - src.startUs < ProjectEdit.EFFECT_MIN_US) return this
+    if (src.endUs - edit.atUs < ProjectEdit.EFFECT_MIN_US) return this
+    val left = src.copy(durationUs = edit.atUs - src.startUs)
+    val right = src.copy(id = edit.newId, startUs = edit.atUs, durationUs = src.endUs - edit.atUs)
+    // Preserve list position (z-order): replace the original in place with its
+    // left half, then insert the right half immediately after it.
+    val out = buildList {
+        for (s in effectSegments) {
+            if (s.id == src.id) { add(left); add(right) } else add(s)
+        }
+    }
+    return copy(effectSegments = out)
 }

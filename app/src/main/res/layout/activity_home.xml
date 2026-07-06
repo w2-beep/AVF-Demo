@@ -32,7 +32,8 @@
         android:layout_marginBottom="16dp"
         android:padding="16dp"
         android:text="Editor Demo"
-        android:textSize="18sp" />
+        android:textSize="18sp"
+        android:visibility="gone" />
 
     <Button
         android:id="@+id/btn_home_studio"

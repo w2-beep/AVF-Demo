@@ -43,7 +43,6 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
@@ -200,14 +199,6 @@ fun StudioScreen(
             }
 
             BottomToolbar(state, onIntent)
-
-            if (state.exporting) {
-                LinearProgressIndicator(
-                    progress = { state.exportProgress },
-                    modifier = Modifier.fillMaxWidth(),
-                    color = StudioColors.Accent,
-                )
-            }
         }
         // 剪映-style floating tool page (ADR-0005 UX): the active tool renders as its
         // own bottom layer OVER the control stack — it never reflows the column, so
@@ -216,6 +207,57 @@ fun StudioScreen(
         if (state.activeTool != null) {
             ToolOverlay(state, onIntent, onAddPipClick)
         }
+        // 导出进度窗：全屏模态遮罩 + 居中卡片，导出期间挡住所有交互（scrim 吞点击），
+        // 完成/失败由 ViewModel 翻 exporting=false 后自动消失，结果走 Snackbar 提示。
+        if (state.exporting) {
+            ExportProgressOverlay(progress = state.exportProgress)
+        }
+        }
+    }
+}
+
+// 导出进度窗：铺满屏幕的半透明遮罩，中央一张卡片显示圆形进度、百分比与提示文字。
+// 遮罩自身 clickable 无操作（吞掉点击 + 关闭涟漪），导出期间用户无法误触下层。
+@Composable
+private fun ExportProgressOverlay(progress: Float) {
+    val pct = (progress.coerceIn(0f, 1f) * 100).toInt()
+    Box(
+        Modifier
+            .fillMaxSize()
+            .background(Color(0xCC000000))
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+            ) {},
+        contentAlignment = Alignment.Center,
+    ) {
+        Column(
+            Modifier
+                .clip(RoundedCornerShape(16.dp))
+                .background(StudioColors.Surface)
+                .padding(horizontal = 32.dp, vertical = 28.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            Box(contentAlignment = Alignment.Center) {
+                CircularProgressIndicator(
+                    progress = { progress.coerceIn(0f, 1f) },
+                    modifier = Modifier.size(72.dp),
+                    color = StudioColors.Accent,
+                    trackColor = StudioColors.SurfaceVariant,
+                    strokeWidth = 6.dp,
+                )
+                Text(
+                    "$pct%",
+                    color = StudioColors.OnSurface,
+                    fontSize = 18.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+            }
+            Spacer(Modifier.height(18.dp))
+            Text("正在导出…", color = StudioColors.OnSurface, fontSize = 15.sp,
+                 fontWeight = FontWeight.Medium)
+            Spacer(Modifier.height(6.dp))
+            Text("请勿退出或锁屏", color = StudioColors.OnSurfaceMuted, fontSize = 12.sp)
         }
     }
 }

@@ -2,12 +2,20 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:tools="http://schemas.android.com/tools">
 
-    <!-- Read local video files. Android 13+ replaces broad EXTERNAL_STORAGE
-         with the per-type READ_MEDIA_VIDEO permission. -->
+    <!-- Read local media files. Android 13+ replaces broad EXTERNAL_STORAGE
+         with per-type READ_MEDIA_* permissions (video for clips, images for the
+         Image Clip import, audio for completeness). -->
     <uses-permission android:name="android.permission.READ_MEDIA_VIDEO" />
+    <uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />
+    <uses-permission android:name="android.permission.READ_MEDIA_AUDIO" />
     <uses-permission
         android:name="android.permission.READ_EXTERNAL_STORAGE"
         android:maxSdkVersion="32" />
+
+    <!-- Requested up-front at launch alongside media read (HomeActivity), so the
+         user grants everything once instead of per-Activity. -->
+    <uses-permission android:name="android.permission.CAMERA" />
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
 
     <!-- Required to write avf-demo.log into /sdcard/AVF/ on targetSdk 30+
          (scoped storage). User must grant this manually via Settings →

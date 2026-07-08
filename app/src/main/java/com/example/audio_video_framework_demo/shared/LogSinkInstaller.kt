@@ -1,11 +1,8 @@
 package com.example.audio_video_framework_demo.shared
 
 import android.app.Activity
-import android.content.Intent
-import android.net.Uri
 import android.os.Build
 import android.os.Environment
-import android.provider.Settings
 import android.widget.Toast
 import com.example.audio_video_framework_demo.NativePlayer
 import java.io.File
@@ -61,21 +58,8 @@ object LogSinkInstaller {
             Toast.makeText(activity,
                 "Grant 'All files access' to put logs in /sdcard/AVF/",
                 Toast.LENGTH_LONG).show()
-            openAllFilesAccessSettings(activity)
+            AppPermissions.openAllFilesAccessSettings(activity)
         }
         return if (ok) chosen else null
-    }
-
-    private fun openAllFilesAccessSettings(activity: Activity) {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return
-        try {
-            val intent = Intent(
-                Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
-                Uri.parse("package:${activity.packageName}")
-            )
-            activity.startActivity(intent)
-        } catch (_: Exception) {
-            activity.startActivity(Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION))
-        }
     }
 }

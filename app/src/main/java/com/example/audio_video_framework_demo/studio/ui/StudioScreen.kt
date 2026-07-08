@@ -225,6 +225,11 @@ fun StudioScreen(
             // overlay over this stack (below), and the soft keyboard pans the whole
             // window up (manifest adjustPan) instead of resizing it, so even text
             // editing only SLIDES the canvas, never shrinks it.
+            // 剪映: the whole control stack — transport, timeline AND the bottom tool
+            // bar — only exists once there's a clip. On an empty project the tools
+            // (剪辑/文字/变速/…) would act on nothing, so import happens solely via the
+            // top +/图片 buttons and the empty-state 导入视频 button. No content ⇒ no
+            // bottom bar (avoids showing a dead control state).
             if (state.hasContent) {
                 TransportBar(state, onIntent)
                 Timeline(
@@ -235,9 +240,8 @@ fun StudioScreen(
                         .fillMaxWidth()
                         .background(StudioColors.Background),
                 )
+                BottomToolbar(state, onIntent)
             }
-
-            BottomToolbar(state, onIntent)
         }
         // 剪映-style floating tool page (ADR-0005 UX): the active tool renders as its
         // own bottom layer OVER the control stack — it never reflows the column, so

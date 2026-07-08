@@ -127,6 +127,11 @@ sealed interface EditorIntent {
     data class SetTextStyleCommit(
         val textStyle: com.example.audio_video_framework_demo.TextStyle,
     ) : EditorIntent
+    /** Set the Canvas Ratio (画布比例, CONTEXT.md) — reshape the Project Resolution
+     *  to [width]×[height] (already resolved from the picked ratio, incl. 原始). One
+     *  undo + a HOT canvas swap (setProjectResolution, no decoder reopen, no flash).
+     *  Clips keep their normalized Layout; the picture re-fits into the new shape. */
+    data class SetCanvasRatio(val width: Int, val height: Int) : EditorIntent
     object Undo : EditorIntent
     object Redo : EditorIntent
 

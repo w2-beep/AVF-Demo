@@ -50,7 +50,7 @@ object StudioTools {
         StudioTool(SPEED, "变速", Icons.Filled.Speed),
         StudioTool(EFFECT, "特效", Icons.Filled.AutoAwesome),
         StudioTool(TRANSITION, "转场", Icons.Filled.Animation),
-        StudioTool(RATIO, "比例", Icons.Filled.AspectRatio, placeholder = true),
+        StudioTool(RATIO, "比例", Icons.Filled.AspectRatio),
         StudioTool(EFFECT_ADJUST, "调节", Icons.Filled.Tune),
         StudioTool(EFFECT_REPLACE, "替换", Icons.Filled.SwapHoriz),
     )

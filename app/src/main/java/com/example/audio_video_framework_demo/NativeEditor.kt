@@ -487,6 +487,16 @@ class NativeEditor {
     /** Composition rate (project fps) for preview playback (ADR-0011); default 30. */
     fun setProjectFps(fps: Int): Boolean = nativeSetProjectFps(handle, fps)
 
+    /**
+     * Set the Project Resolution — the composition canvas size (画布比例, ADR-0016).
+     * Both Preview and Export composite at it; Layouts are normalized against it.
+     * On a PREPARED editor this pushes live into the Compositor (rebuilds only the
+     * FBO), so a Canvas Ratio change reshapes the canvas without reopening decoders.
+     * Pass ≤0 for either dim to fall back to the engine default (720×1280).
+     */
+    fun setProjectResolution(width: Int, height: Int): Boolean =
+        handle != 0L && nativeSetProjectResolution(handle, width, height)
+
     /** Current clip duration in ms, or -1 if not prepared. */
     fun durationMs(): Long = nativeDurationMs(handle)
 
@@ -746,6 +756,7 @@ class NativeEditor {
     private external fun nativeClearClips(handle: Long): Boolean
     private external fun nativeReconcile(handle: Long, playheadMs: Long): Boolean
     private external fun nativeSetProjectFps(handle: Long, fps: Int): Boolean
+    private external fun nativeSetProjectResolution(handle: Long, width: Int, height: Int): Boolean
     private external fun nativeDurationMs(handle: Long): Long
     private external fun nativePositionMs(handle: Long): Long
     private external fun nativeScrubProxyCount(handle: Long): Long

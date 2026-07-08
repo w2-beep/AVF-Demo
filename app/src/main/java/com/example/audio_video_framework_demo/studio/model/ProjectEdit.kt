@@ -133,6 +133,12 @@ sealed interface ProjectEdit {
     /** Remove the boundary Transition after [afterClipId] on [trackId] (转场→无). */
     data class RemoveTransition(val trackId: String, val afterClipId: String) : ProjectEdit
 
+    /** Set the Canvas Ratio (画布比例, CONTEXT.md) by writing the concrete Project
+     *  Resolution. A pure re-parameterisation: it reshapes the canvas only — every
+     *  clip keeps its normalized Layout / transform / Keyframes, so it never changes
+     *  clip timing → no repack. The engine pushes it HOT via setProjectResolution. */
+    data class SetCanvasSize(val width: Int, val height: Int) : ProjectEdit
+
     // --- Effect Segments (特效段, 剪映 画面特效, avf ADR-0046 / demo ADR-0009) ------
 
     /** Add an Effect Segment. 剪映 auto-stack: the reducer places it on the lowest
@@ -201,6 +207,7 @@ fun EditProject.apply(edit: ProjectEdit): EditProject = when (edit) {
     is ProjectEdit.Freeze -> applyFreeze(edit)
     is ProjectEdit.AddTransition -> applyAddTransition(edit)
     is ProjectEdit.RemoveTransition -> applyRemoveTransition(edit)
+    is ProjectEdit.SetCanvasSize -> applySetCanvasSize(edit)
     is ProjectEdit.AddEffect -> applyAddEffect(edit)
     is ProjectEdit.MoveEffect -> applyMoveEffect(edit)
     is ProjectEdit.TrimEffect -> applyTrimEffect(edit)
@@ -547,6 +554,14 @@ private fun EditProject.applyRemoveTransition(edit: ProjectEdit.RemoveTransition
     val remaining = track.transitions.filterNot { it.afterClipId == edit.afterClipId }
     if (remaining.size == track.transitions.size) return this
     return replaceTrack(track.copy(transitions = remaining))
+}
+
+private fun EditProject.applySetCanvasSize(edit: ProjectEdit.SetCanvasSize): EditProject {
+    // Reshape the canvas only; clips are untouched (normalized Layout re-fits at
+    // composite time). No-op on a degenerate or unchanged size.
+    if (edit.width <= 0 || edit.height <= 0) return this
+    if (edit.width == projectWidth && edit.height == projectHeight) return this
+    return copy(projectWidth = edit.width, projectHeight = edit.height)
 }
 
 // --- Effect Segments (特效段, avf ADR-0046 / demo ADR-0009) ---------------------

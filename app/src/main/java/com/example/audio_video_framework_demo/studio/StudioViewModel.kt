@@ -194,6 +194,7 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
             is EditorIntent.SetTextAnimSelected -> onSetTextAnim(intent.textAnim)
             is EditorIntent.SetTextStyleLive -> onSetTextStyleLive(intent.textStyle)
             is EditorIntent.SetTextStyleCommit -> onSetTextStyleCommit(intent.textStyle)
+            is EditorIntent.SetCanvasRatio -> commit(_state.value.project.apply(ProjectEdit.SetCanvasSize(intent.width, intent.height)))
             EditorIntent.Undo -> onUndo()
             EditorIntent.Redo -> onRedo()
 

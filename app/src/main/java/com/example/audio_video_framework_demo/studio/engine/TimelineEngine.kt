@@ -163,6 +163,7 @@ class TimelineEngine {
         if (!e.setPreviewSurface(s)) { e.release(); return false }
         fontBytes?.let { e.setDefaultFont(it) }
         e.setProjectFps(project.projectFps)
+        e.setProjectResolution(project.projectWidth, project.projectHeight)  // 画布比例 (CONTEXT)
 
         if (!addAll(e, project)) { e.release(); return false }
 
@@ -205,6 +206,11 @@ class TimelineEngine {
         // [surfaceDirty], not identity.
         if (surfaceDirty || surface !== editorSurface) return rebuild(project, playheadUs)
 
+        // 画布比例 (CONTEXT "Canvas Ratio"): push the Project Resolution HOT into the
+        // live Compositor (rebuilds only its FBO — decoders / EGL / surface survive)
+        // BEFORE re-staging clips, so a ratio change reshapes the canvas without a
+        // full editor teardown. Idempotent when the size is unchanged.
+        e.setProjectResolution(project.projectWidth, project.projectHeight)
         if (!e.clearClips() || !addAll(e, project) || !e.reconcile(playheadUs)) {
             // Half-applied or unsupported edit — start clean from a full rebuild.
             return rebuild(project, playheadUs)

@@ -74,3 +74,24 @@ Speed; overloading a Clip would carry dead fields, avf ADR-0010's rejected
 "source-optional clip").
 _Avoid_: overlay lane (that carries picture Clips — 特效轨 carries effects), 特效
 track over-the-mix (audio has no such thing).
+
+### Canvas
+
+**Canvas Ratio (画布比例)**:
+The host-facing presentation of the engine's Project Resolution (`AVF/CONTEXT.md`)
+as an aspect-ratio choice — the 剪映 比例 tab. Picking a ratio (原始 / 9:16 / 16:9 /
+1:1 / 4:3 / 3:4 / 2.35:1) resolves to a concrete `projectWidth × projectHeight`
+via one rule: the **longer edge is fixed at 1280**, both dims rounded to even (H.264),
+so the default 9:16 project stays exactly `720×1280`. It is NOT a new stored field —
+the ratio is fully captured by `EditProject.projectWidth/projectHeight`; the active
+chip is derived by matching those against each preset's computed dims. Changing it
+只 reshapes the canvas: every Clip keeps its **normalized** `Layout` / transform /
+Keyframes, and the Compositor re-composites into the new shape — an identity clip
+(`scale = 1`) re-`Aspect-Fit`s for free, a manually-placed one keeps its relative
+placement (对齐剪映). Applied HOT via the engine's live `setProjectResolution` on the
+reconcile/rebuild path (only the Compositor FBO rebuilds; decoders / EGL / surface /
+playhead survive — no flash), NOT a full editor teardown.
+_Avoid_: 原始 as a persistent mode (it is a one-shot compute of the main video
+track's first clip's source aspect at pick time, not a live-tracking state), canvas
+size / project size (say Canvas Ratio for the UI choice, Project Resolution for the
+engine canvas), resolution (ambiguous — that is the encoder/export concern).

@@ -258,4 +258,22 @@ class ProjectEditTest {
             .apply(ProjectEdit.Split("a", 3_000_000, "a2"))
         assertTrue(p.mainVideoTrack!!.transitions.isEmpty())
     }
+
+    @Test
+    fun set_canvas_size_reshapes_without_touching_clips() {
+        val p = projectWith(videoClip("a", 10_000_000))
+        val out = p.apply(ProjectEdit.SetCanvasSize(1280, 720))
+        assertEquals(1280, out.projectWidth)
+        assertEquals(720, out.projectHeight)
+        // Clips and timing are untouched by a ratio change (normalized Layout re-fits).
+        assertEquals(p.mainVideoTrack!!.clips, out.mainVideoTrack!!.clips)
+        assertEquals(p.durationUs, out.durationUs)
+    }
+
+    @Test
+    fun set_canvas_size_ignores_degenerate_and_unchanged() {
+        val p = projectWith(videoClip("a", 10_000_000))
+        assertTrue(p === p.apply(ProjectEdit.SetCanvasSize(0, 720)))
+        assertTrue(p === p.apply(ProjectEdit.SetCanvasSize(720, 1280))) // == default, unchanged
+    }
 }

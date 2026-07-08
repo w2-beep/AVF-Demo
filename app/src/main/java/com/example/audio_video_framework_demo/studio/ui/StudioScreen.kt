@@ -3,6 +3,7 @@ package com.example.audio_video_framework_demo.studio.ui
 import android.view.Surface
 import android.view.SurfaceHolder
 import android.view.SurfaceView
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -59,7 +60,10 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -68,6 +72,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import com.example.audio_video_framework_demo.NativeEditor
 import com.example.audio_video_framework_demo.studio.EditorIntent
 import com.example.audio_video_framework_demo.studio.StudioUiState
+import com.example.audio_video_framework_demo.studio.model.CanvasRatio
 import com.example.audio_video_framework_demo.studio.model.EffectCatalog
 import com.example.audio_video_framework_demo.studio.model.TransitionMath
 
@@ -133,31 +138,65 @@ fun StudioScreen(
                         val paneRatio = maxWidth.value / maxHeight.value
                         val fitW = if (paneRatio > ratio) maxHeight * ratio else maxWidth
                         val fitH = if (paneRatio > ratio) maxHeight else maxWidth / ratio
-                        Box(Modifier.size(fitW, fitH)) {
-                            PreviewSurface(
-                                modifier = Modifier.fillMaxSize(),
-                                onSurfaceAvailable = onSurfaceAvailable,
-                                onSurfaceDestroyed = onSurfaceDestroyed,
+                        // 预览 SurfaceView 铺满整个(尺寸恒定的)面板;native sink 把画布
+                        // aspect-fit(letterbox)进这个固定 surface(ADR-0020)。换比例时
+                        // surface 尺寸不变——SurfaceFlinger 不会把旧帧缓冲拉伸到新边界,
+                        // 只有 native 的 letterbox 在新画布帧到达时改变,故不再出现短暂
+                        // 拉伸/压缩(避免了把 surface 尺寸绑到视频框的旧写法)。
+                        PreviewSurface(
+                            modifier = Modifier.fillMaxSize(),
+                            onSurfaceAvailable = onSurfaceAvailable,
+                            onSurfaceDestroyed = onSurfaceDestroyed,
+                        )
+                        // 画布边界(剪映): the sink black-fills the whole (constant)
+                        // surface, so on its own the canvas rectangle is invisible —
+                        // you can't tell the ratio. Paint the app background over the
+                        // SURROUND (everything outside the centered canvas rect) and
+                        // stroke a thin border on the rect, so the canvas reads as a
+                        // distinct ratio-shaped rectangle that changes shape with the
+                        // ratio, while the surface itself never resizes (no stretch).
+                        val chromeColor = StudioColors.Background
+                        val canvasBorder = StudioColors.OnSurfaceMuted.copy(alpha = 0.6f)
+                        Canvas(Modifier.fillMaxSize()) {
+                            val cw = fitW.toPx()
+                            val ch = fitH.toPx()
+                            val left = ((size.width - cw) / 2f).coerceAtLeast(0f)
+                            val top = ((size.height - ch) / 2f).coerceAtLeast(0f)
+                            // Only one orientation's bands are non-zero (centered fit).
+                            if (top > 0.5f) {
+                                drawRect(chromeColor, Offset(0f, 0f), Size(size.width, top))
+                                drawRect(chromeColor, Offset(0f, top + ch), Size(size.width, size.height - top - ch))
+                            }
+                            if (left > 0.5f) {
+                                drawRect(chromeColor, Offset(0f, top), Size(left, ch))
+                                drawRect(chromeColor, Offset(left + cw, top), Size(size.width - left - cw, ch))
+                            }
+                            drawRect(
+                                color = canvasBorder,
+                                topLeft = Offset(left, top),
+                                size = Size(cw, ch),
+                                style = Stroke(width = 1.dp.toPx()),
                             )
-                            // 剪映 canvas direct manipulation (ADR-0003): show the
-                            // transform box when ANY clip (video / freeze / text)
-                            // is selected and visible at the playhead. Text Clips
-                            // carry their measured source dims so the box hugs the
-                            // rendered text (Phase 2).
-                            val sel = state.selectedClip
-                            if (sel != null &&
-                                state.playheadUs >= sel.timelineStartUs &&
-                                state.playheadUs < sel.timelineEndUs
-                            ) {
-                                val density = LocalDensity.current
-                                // Show the resolved pose at the playhead: static
-                                // fields, or the animated curve sample for a
-                                // keyframed clip (demo ADR-0004) so the box hugs
-                                // the moving picture.
-                                val fps = state.project.projectFps.coerceAtLeast(1)
-                                val frameUs = 1_000_000L / fps
-                                val gridUs = (state.playheadUs / frameUs) * frameUs
-                                val pose = sel.evalAt(sel.keyframeAnchorAt(gridUs))
+                        }
+                        // 剪映 canvas direct manipulation (ADR-0003): show the transform
+                        // box when ANY clip (video / freeze / text) is selected and
+                        // visible at the playhead. The box is pinned to the centered
+                        // video rect (fitW×fitH) that mirrors the native letterbox, so
+                        // its geometry matches the drawn picture, not the full surface.
+                        val sel = state.selectedClip
+                        if (sel != null &&
+                            state.playheadUs >= sel.timelineStartUs &&
+                            state.playheadUs < sel.timelineEndUs
+                        ) {
+                            val density = LocalDensity.current
+                            // Show the resolved pose at the playhead: static fields, or
+                            // the animated curve sample for a keyframed clip (demo
+                            // ADR-0004) so the box hugs the moving picture.
+                            val fps = state.project.projectFps.coerceAtLeast(1)
+                            val frameUs = 1_000_000L / fps
+                            val gridUs = (state.playheadUs / frameUs) * frameUs
+                            val pose = sel.evalAt(sel.keyframeAnchorAt(gridUs))
+                            Box(Modifier.size(fitW, fitH)) {
                                 CanvasTransformOverlay(
                                     paneWidthPx = with(density) { fitW.toPx() },
                                     paneHeightPx = with(density) { fitH.toPx() },
@@ -505,7 +544,7 @@ private fun BoxScope.ToolOverlay(
             StudioTools.EFFECT -> EffectCatalogPanel(state, onIntent, replacing = false)
             StudioTools.EFFECT_REPLACE -> EffectCatalogPanel(state, onIntent, replacing = true)
             StudioTools.EFFECT_ADJUST -> EffectAdjustPanel(state, onIntent)
-            StudioTools.RATIO -> PlaceholderPanel(toolId)
+            StudioTools.RATIO -> RatioPanel(state, onIntent)
         }
     }
 }
@@ -907,6 +946,44 @@ private fun EffectAdjustPanel(state: StudioUiState, onIntent: (EditorIntent) -> 
             PanelAction(Icons.Filled.ContentCut, "分割") { onIntent(EditorIntent.SplitSelectedEffect) }
             PanelAction(Icons.Filled.ContentCopy, "复制") { onIntent(EditorIntent.DuplicateSelectedEffect) }
             PanelAction(Icons.Filled.Delete, "删除") { onIntent(EditorIntent.DeleteSelectedEffect) }
+        }
+    }
+}
+
+/**
+ * 比例 (画布比例, CONTEXT "Canvas Ratio"). A grid of the 剪映 ratio presets; tapping
+ * one reshapes the Project Resolution (longer edge = 1280, even dims) via a HOT
+ * canvas swap — clips keep their normalized Layout and the preview re-letterboxes
+ * within the same pane, so the timeline below never reflows. 原始 derives from the
+ * main track's first clip's source aspect (falls back to the current size when its
+ * dims aren't known yet). The active chip is the preset matching the current dims.
+ */
+@Composable
+private fun RatioPanel(state: StudioUiState, onIntent: (EditorIntent) -> Unit) {
+    PanelContainer {
+        val curW = state.project.projectWidth
+        val curH = state.project.projectHeight
+        val original = CanvasRatio.originalSize(state.project)
+        CanvasRatio.presets.chunked(4).forEach { row ->
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                row.forEach { ratio ->
+                    val selected = if (ratio == CanvasRatio.ORIGINAL) {
+                        original != null && original == (curW to curH)
+                    } else {
+                        CanvasRatio.sizeOf(ratio) == (curW to curH)
+                    }
+                    TransitionOption(
+                        label = ratio.label,
+                        selected = selected,
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        val (w, h) = CanvasRatio.resolve(ratio, state.project, curW, curH)
+                        onIntent(EditorIntent.SetCanvasRatio(w, h))
+                    }
+                }
+                repeat(4 - row.size) { Spacer(Modifier.weight(1f)) }
+            }
+            Spacer(Modifier.height(8.dp))
         }
     }
 }

@@ -1307,6 +1307,22 @@ JNI_FN(jboolean, nativeSetProjectFps)(JNIEnv*, jobject, jlong handle, jint fps) 
     return JNI_TRUE;
 }
 
+JNI_FN(jboolean, nativeSetProjectResolution)(
+        JNIEnv*, jobject, jlong handle, jint width, jint height) {
+    auto* h = holder_of(handle);
+    if (!h) return JNI_FALSE;
+    // 画布比例 (ADR-0016): on a prepared editor this pushes live into the Compositor
+    // (rebuilds only the FBO); before prepare it just records the canvas.
+    auto r = h->editor->set_project_resolution(
+        static_cast<int>(width), static_cast<int>(height));
+    if (!r) {
+        LOGW("set_project_resolution(%dx%d) failed: %s", static_cast<int>(width),
+             static_cast<int>(height), r.error().message().c_str());
+        return JNI_FALSE;
+    }
+    return JNI_TRUE;
+}
+
 // --- timeline preview (ADR-0004: prepare() + frame-accurate seek()) --------
 //
 // prepare() builds the lean preview graph (audio master clock + GL sink for

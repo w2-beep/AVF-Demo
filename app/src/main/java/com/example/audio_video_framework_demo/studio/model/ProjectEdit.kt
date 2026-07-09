@@ -44,6 +44,16 @@ sealed interface ProjectEdit {
 
     data class SetSpeed(val clipId: String, val speed: Float, val pitchFollow: Boolean) : ProjectEdit
 
+    /** Reverse (倒放, CONTEXT "Reverse" / avf ADR-0031): flip a media clip's
+     *  [EditClip.reversed] so it plays its trimmed source span backwards. A pure
+     *  re-parameterisation — whole-source reverse mirrors the trim at prepare()
+     *  but keeps the same trim span + Speed, so the timeline duration and gapless
+     *  packing are unchanged (no repack). No-op on a still (Text / Image / Freeze):
+     *  a still has no reversible source span. Realising it needs the reversed
+     *  rendition materialized first ([NativeEditor.materializeReversals]); the
+     *  ViewModel drives that async before reconciling the preview. */
+    data class SetReversed(val clipId: String, val reversed: Boolean) : ProjectEdit
+
     /** Add a pre-formed Text Clip; placed on a text track at its timelineStart. */
     data class AddText(val clip: EditClip) : ProjectEdit
 
@@ -196,6 +206,7 @@ fun EditProject.apply(edit: ProjectEdit): EditProject = when (edit) {
     is ProjectEdit.MoveToTrack -> applyMoveToTrack(edit)
     is ProjectEdit.Trim -> applyTrim(edit)
     is ProjectEdit.SetSpeed -> applySetSpeed(edit)
+    is ProjectEdit.SetReversed -> applySetReversed(edit)
     is ProjectEdit.AddText -> applyAddText(edit)
     is ProjectEdit.AddOverlay -> applyAddOverlay(edit)
     is ProjectEdit.SetText -> applySetText(edit)
@@ -417,6 +428,21 @@ private fun EditProject.applySetSpeed(edit: ProjectEdit.SetSpeed): EditProject {
         if (it.id == edit.clipId) it.copy(speed = speed, pitchFollow = edit.pitchFollow) else it
     }
     return replaceTrack(repackedVideo(track.copy(clips = newClips)))
+}
+
+private fun EditProject.applySetReversed(edit: ProjectEdit.SetReversed): EditProject {
+    val track = trackOf(edit.clipId) ?: return this
+    val c = track.clips.first { it.id == edit.clipId }
+    // A still (Text / Image / Freeze) has no reversible source span (avf ADR-0031
+    // ignores reversed for a Freeze; Text / Image carry no media source at all).
+    if (c.isStill) return this
+    if (c.reversed == edit.reversed) return this
+    val newClips = track.clips.map {
+        if (it.id == edit.clipId) it.copy(reversed = edit.reversed) else it
+    }
+    // Whole-source reverse keeps the trim span + Speed, so clip timing is unchanged
+    // → no repack (mirrors applySetTransform / applySetSpeed's non-timing edits).
+    return replaceTrack(track.copy(clips = newClips))
 }
 
 private fun EditProject.applySetText(edit: ProjectEdit.SetText): EditProject {

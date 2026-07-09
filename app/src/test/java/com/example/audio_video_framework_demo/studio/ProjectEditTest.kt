@@ -148,6 +148,34 @@ class ProjectEditTest {
     }
 
     @Test
+    fun set_reversed_toggles_flag_without_changing_timing() {
+        val p = projectWith(videoClip("a", 10_000_000), videoClip("b", 4_000_000))
+        val out = p.apply(ProjectEdit.SetReversed("a", true))
+        val a = out.mainVideoTrack!!.sortedClips[0]
+        assertTrue(a.reversed)
+        // Whole-source reverse mirrors the trim at prepare (avf ADR-0031) but keeps
+        // the same trim span + Speed, so the timeline duration and gapless packing
+        // are untouched — a pure re-parameterisation, no repack.
+        assertEquals(p.durationUs, out.durationUs)
+        assertEquals(
+            p.mainVideoTrack!!.sortedClips[1].timelineStartUs,
+            out.mainVideoTrack!!.sortedClips[1].timelineStartUs,
+        )
+        // Toggling back off restores a forward clip.
+        val back = out.apply(ProjectEdit.SetReversed("a", false))
+        assertFalse(back.mainVideoTrack!!.sortedClips[0].reversed)
+    }
+
+    @Test
+    fun set_reversed_is_rejected_on_a_still_clip() {
+        var p = projectWith(videoClip("a", 10_000_000))
+        val t = EditClip(id = "t", sourceUri = "", text = "hi", stillDurationUs = 3_000_000, timelineStartUs = 0)
+        p = p.apply(ProjectEdit.AddText(t))
+        // A still (Text / Image / Freeze) has no reversible source span → no-op.
+        assertEquals(p, p.apply(ProjectEdit.SetReversed("t", true)))
+    }
+
+    @Test
     fun freeze_is_rejected_on_a_still_clip() {
         var p = projectWith(videoClip("a", 10_000_000))
         val t = EditClip(id = "t", sourceUri = "", text = "hi", stillDurationUs = 3_000_000, timelineStartUs = 0)

@@ -76,6 +76,14 @@ class TimelineEngine {
     private var surfaceDirty = false
     private var workDir: String? = null
     private var fontBytes: ByteArray? = null
+    // Reverse (倒放, avf ADR-0031): a TRANSIENT editor whose only job is to
+    // materialize reversed renditions into the shared work dir (no preview
+    // surface, never prepared). Kept alive across the async worker so the JNI
+    // handle survives until [Listener.onReverseDone]; released by the host via
+    // [releaseReverseEditor] (mirrors EditorActivity's proven flow). The rendition
+    // it writes is cached by source_uri, so the LIVE editor's next reconcile maps
+    // the reversed clip to it — the two editors never touch the same handle.
+    private var reverseEditor: NativeEditor? = null
 
     @Synchronized
     fun setSurface(s: Surface?) {
@@ -274,6 +282,52 @@ class TimelineEngine {
             ) return false
         }
         return true
+    }
+
+    /**
+     * Reverse (倒放, avf ADR-0031): materialize a reversed rendition for every
+     * reversed clip in [project] that still lacks one, ASYNC. Uses a transient
+     * editor (no preview surface, never prepared) so the LIVE preview keeps
+     * playing the forward version until the render is cached; the ViewModel then
+     * reconciles the live editor, whose prepare() maps each reversed clip to the
+     * freshly-cached file. [onProgress] / [onDone] fire on the native notify
+     * thread — marshal before touching UI state. Returns false if it couldn't
+     * even start (no work dir / add failed); [onDone] is NOT called in that case.
+     * Call [releaseReverseEditor] from the main thread once [onDone] has fired.
+     */
+    @Synchronized
+    fun materializeReversals(
+        project: EditProject,
+        onProgress: (Double) -> Unit,
+        onDone: (Boolean, String) -> Unit,
+    ): Boolean {
+        val dir = workDir ?: return false
+        // Drop any prior transient (a re-tapped reverse before the last finished).
+        reverseEditor?.release()
+        reverseEditor = null
+        val e = NativeEditor()
+        e.setListener(object : NativeEditor.Listener {
+            override fun onReverseProgress(progress: Double) = onProgress(progress)
+            override fun onReverseDone(success: Boolean, message: String) =
+                onDone(success, message)
+        })
+        if (!e.setWorkDir(dir)) { e.release(); return false }
+        // Add ONLY the clips (all tracks) so the materialize worker can see which
+        // sources are reversed. No surface, no prepare, no transitions / effect
+        // spans — those are irrelevant to reversing a source (mirrors EditorActivity).
+        val added = project.tracks.all { t -> t.sortedClips.all { addClip(e, t.id, it) } }
+        if (!added) { e.release(); return false }
+        if (!e.materializeReversals()) { e.release(); return false }
+        reverseEditor = e
+        return true
+    }
+
+    /** Release the transient reverse editor once [Listener.onReverseDone] has
+     *  fired (call from the main thread). No-op if none is live. */
+    @Synchronized
+    fun releaseReverseEditor() {
+        reverseEditor?.release()
+        reverseEditor = null
     }
 
     /**
@@ -558,5 +612,7 @@ class TimelineEngine {
         editor?.release()
         editor = null
         editorSurface = null
+        reverseEditor?.release()
+        reverseEditor = null
     }
 }

@@ -32,10 +32,12 @@ import androidx.compose.material.icons.automirrored.filled.Redo
 import androidx.compose.material.icons.automirrored.filled.Undo
 import androidx.compose.material.icons.filled.AcUnit
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.ContentCut
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Diamond
+import androidx.compose.material.icons.filled.FastRewind
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
@@ -214,6 +216,17 @@ fun StudioScreen(
                     if (state.isRebuilding) {
                         CircularProgressIndicator(color = StudioColors.Accent)
                     }
+                    // 倒放后台任务浮标 (剪映「N个任务进行中」/「倒放 X%」, ADR-0031):
+                    // 非阻塞地贴在预览左下角，带进度与取消，整个界面照常可操作。
+                    if (state.reversingClipId != null) {
+                        ReverseTaskPill(
+                            progress = state.reverseProgress,
+                            onCancel = { onIntent(EditorIntent.CancelReverse) },
+                            modifier = Modifier
+                                .align(Alignment.BottomStart)
+                                .padding(start = 12.dp, bottom = 12.dp),
+                        )
+                    }
                 } else {
                     EmptyState(onImportClick)
                 }
@@ -253,16 +266,21 @@ fun StudioScreen(
         // 导出进度窗：全屏模态遮罩 + 居中卡片，导出期间挡住所有交互（scrim 吞点击），
         // 完成/失败由 ViewModel 翻 exporting=false 后自动消失，结果走 Snackbar 提示。
         if (state.exporting) {
-            ExportProgressOverlay(progress = state.exportProgress)
+            ProcessingOverlay(
+                progress = state.exportProgress,
+                title = "正在导出…",
+                subtitle = "请勿退出或锁屏",
+            )
         }
         }
     }
 }
 
-// 导出进度窗：铺满屏幕的半透明遮罩，中央一张卡片显示圆形进度、百分比与提示文字。
-// 遮罩自身 clickable 无操作（吞掉点击 + 关闭涟漪），导出期间用户无法误触下层。
+// 全屏进度窗（导出 / 倒放共用）：铺满屏幕的半透明遮罩，中央一张卡片显示圆形进度、
+// 百分比与提示文字。遮罩自身 clickable 无操作（吞掉点击 + 关闭涟漪），处理期间用户
+// 无法误触下层。[title] 主提示（正在导出… / 正在倒放…），[subtitle] 副提示。
 @Composable
-private fun ExportProgressOverlay(progress: Float) {
+private fun ProcessingOverlay(progress: Float, title: String, subtitle: String) {
     val pct = (progress.coerceIn(0f, 1f) * 100).toInt()
     Box(
         Modifier
@@ -297,10 +315,48 @@ private fun ExportProgressOverlay(progress: Float) {
                 )
             }
             Spacer(Modifier.height(18.dp))
-            Text("正在导出…", color = StudioColors.OnSurface, fontSize = 15.sp,
+            Text(title, color = StudioColors.OnSurface, fontSize = 15.sp,
                  fontWeight = FontWeight.Medium)
             Spacer(Modifier.height(6.dp))
-            Text("请勿退出或锁屏", color = StudioColors.OnSurfaceMuted, fontSize = 12.sp)
+            Text(subtitle, color = StudioColors.OnSurfaceMuted, fontSize = 12.sp)
+        }
+    }
+}
+
+// 倒放后台任务浮标 (剪映「N个任务进行中」/「倒放 X%」, ADR-0031): a small non-blocking
+// pill over the preview showing a determinate spinner + progress and a ✕ to cancel.
+// It never intercepts editing gestures elsewhere — only its own surface is clickable.
+@Composable
+private fun ReverseTaskPill(progress: Float, onCancel: () -> Unit, modifier: Modifier = Modifier) {
+    val pct = (progress.coerceIn(0f, 1f) * 100).toInt()
+    Row(
+        modifier
+            .clip(RoundedCornerShape(18.dp))
+            .background(Color(0xE6000000))
+            .padding(start = 10.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        CircularProgressIndicator(
+            progress = { progress.coerceIn(0f, 1f) },
+            modifier = Modifier.size(16.dp),
+            color = StudioColors.Accent,
+            trackColor = StudioColors.SurfaceVariant,
+            strokeWidth = 2.dp,
+        )
+        Spacer(Modifier.width(8.dp))
+        Text(
+            "倒放 $pct%",
+            color = StudioColors.OnSurface,
+            fontSize = 13.sp,
+            fontWeight = FontWeight.Medium,
+        )
+        IconButton(onClick = onCancel, modifier = Modifier.size(28.dp)) {
+            Icon(
+                Icons.Filled.Close,
+                contentDescription = "取消倒放",
+                tint = StudioColors.OnSurfaceMuted,
+                modifier = Modifier.size(16.dp),
+            )
         }
     }
 }
@@ -556,9 +612,22 @@ private fun BoxScope.ToolOverlay(
 @Composable
 private fun EditPanel(state: StudioUiState, onIntent: (EditorIntent) -> Unit) {
     PanelContainer {
+        // 倒放 (剪映, avf ADR-0031): acts on a selected media clip (video / PiP), not
+        // a still. Highlighted (Accent) + labelled 取消倒放 when the clip is already
+        // reversed. Materialization runs in the BACKGROUND (non-blocking), so the
+        // button stays enabled — a re-tap while one is still processing just toasts.
+        val sel = state.selectedClip
+        val canReverse = sel != null && !sel.isStill
+        val reversed = sel?.reversed == true
         Row(horizontalArrangement = Arrangement.SpaceEvenly, modifier = Modifier.fillMaxWidth()) {
             PanelAction(Icons.Filled.ContentCut, "分割") { onIntent(EditorIntent.SplitAtPlayhead) }
             PanelAction(Icons.Filled.AcUnit, "定格") { onIntent(EditorIntent.FreezeAtPlayhead) }
+            PanelAction(
+                Icons.Filled.FastRewind,
+                if (reversed) "取消倒放" else "倒放",
+                enabled = canReverse,
+                active = reversed,
+            ) { onIntent(EditorIntent.ReverseSelected) }
             PanelAction(Icons.Filled.Delete, "删除", enabled = state.selectedClipId != null) { onIntent(EditorIntent.DeleteSelected) }
             PanelAction(Icons.Filled.ContentCopy, "复制", enabled = state.selectedClipId != null) { onIntent(EditorIntent.DuplicateSelected) }
         }
@@ -1018,15 +1087,23 @@ private fun PanelAction(
     icon: androidx.compose.ui.graphics.vector.ImageVector,
     label: String,
     enabled: Boolean = true,
+    active: Boolean = false,
     onClick: () -> Unit,
 ) {
+    // [active] marks an ON toggle (e.g. 倒放 already applied) — tint Accent, matching
+    // how the bottom bar / ◆ keyframe button signal an engaged state.
+    val tint = when {
+        !enabled -> iconTint(false)
+        active -> StudioColors.Accent
+        else -> StudioColors.OnSurface
+    }
     Column(
         horizontalAlignment = Alignment.CenterHorizontally,
         modifier = Modifier.clickableTool(enabled, onClick),
     ) {
-        Icon(icon, contentDescription = label, tint = iconTint(enabled), modifier = Modifier.size(24.dp))
+        Icon(icon, contentDescription = label, tint = tint, modifier = Modifier.size(24.dp))
         Spacer(Modifier.height(4.dp))
-        Text(label, color = iconTint(enabled), fontSize = 12.sp)
+        Text(label, color = tint, fontSize = 12.sp)
     }
 }
 

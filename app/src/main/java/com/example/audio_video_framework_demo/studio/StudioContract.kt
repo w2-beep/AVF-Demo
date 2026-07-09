@@ -50,6 +50,14 @@ data class StudioUiState(
     val canRedo: Boolean = false,
     val exporting: Boolean = false,
     val exportProgress: Float = 0f,
+    /** The clip whose reversed rendition (倒放, avf ADR-0031) is materializing in
+     *  the BACKGROUND, or null. Non-blocking (剪映「N个任务进行中」): the LIVE timeline
+     *  stays forward and fully editable while this runs; a floating task pill shows
+     *  [reverseProgress] with a cancel button and the clip auto-swaps to reversed
+     *  when materialization finishes. */
+    val reversingClipId: String? = null,
+    /** Progress 0..1 of the background reverse task (drives the floating「倒放 X%」pill). */
+    val reverseProgress: Float = 0f,
     /** Transient one-shot user message (toast); cleared via [EditorIntent.ConsumeMessage]. */
     val message: String? = null,
 ) {
@@ -93,6 +101,14 @@ sealed interface EditorIntent {
     ) : EditorIntent
     data class TrimSelected(val newSourceInUs: Long, val newSourceOutUs: Long) : EditorIntent
     data class SetSpeedSelected(val speed: Float, val pitchFollow: Boolean) : EditorIntent
+    /** Reverse (倒放, CONTEXT "Reverse" / avf ADR-0031): toggle the selected media
+     *  clip between forward and backward playback. Turning it ON materializes the
+     *  reversed rendition in the BACKGROUND (non-blocking「N个任务进行中」task, 剪映),
+     *  then auto-swaps the preview to backward playback; turning it OFF is a plain
+     *  commit back to the forward source. No-op on a still (Text / Image / Freeze). */
+    object ReverseSelected : EditorIntent
+    /** Cancel the in-flight background reverse task (剪映 任务面板的 ✕). */
+    object CancelReverse : EditorIntent
     data class AddText(val text: String) : EditorIntent
     /** Open the text editing session BEFORE the first keystroke (text panel just
      *  appeared). Pre-builds the (empty) Text Clip + its track now so the

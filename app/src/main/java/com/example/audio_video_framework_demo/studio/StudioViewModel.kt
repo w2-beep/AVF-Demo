@@ -63,6 +63,10 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
     // One-shot 文字→动画 entrance preview (剪映: tapping a preset plays it once).
     // Held so a re-tap / manual transport cancels the pending timed pause.
     private var previewJob: Job? = null
+    // Generation token for the background reverse task (倒放). Bumped on start and
+    // cancel so a stale onProgress/onDone from a cancelled task is ignored and never
+    // touches the transient editor a newer task may own.
+    private var reverseGen = 0
     // Undo base for an in-flight 样式/花字 restyle gesture (剪映 live_one_undo):
     // snapshotted on the first SetTextStyleLive, drained by SetTextStyleCommit so
     // a whole slider drag collapses into ONE undo entry. Null = no open gesture.
@@ -187,6 +191,8 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
             is EditorIntent.MoveClipToTrack -> onMoveClipToTrack(intent)
             is EditorIntent.TrimSelected -> selected()?.let { commit(_state.value.project.apply(ProjectEdit.Trim(it.id, intent.newSourceInUs, intent.newSourceOutUs))) }
             is EditorIntent.SetSpeedSelected -> selected()?.let { commit(_state.value.project.apply(ProjectEdit.SetSpeed(it.id, intent.speed, intent.pitchFollow))) }
+            EditorIntent.ReverseSelected -> onReverse()
+            EditorIntent.CancelReverse -> onCancelReverse()
             is EditorIntent.AddText -> onAddText(intent.text)
             EditorIntent.TextSessionStart -> onTextSessionStart()
             is EditorIntent.TextInput -> onTextInput(intent.content)
@@ -365,6 +371,98 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
         )
         // Select the new freeze still so the canvas box is ready to manipulate.
         _state.update { it.copy(selectedClipId = freezeId) }
+    }
+
+    /**
+     * Reverse (倒放, CONTEXT "Reverse" / avf ADR-0031). Toggle the selected media
+     * clip between forward and backward playback WITHOUT blocking the UI:
+     *  - OFF → forward: the source is always available, so a plain [commit] +
+     *    debounced rebuild swaps back (reconcile reopens the forward source).
+     *  - forward → ON: the reversed rendition must be materialized BEFORE prepare()
+     *    or a reconcile would fail fast. So we DON'T flip the live model yet — it
+     *    stays forward (and fully editable / playable) while the rendition is built
+     *    in the BACKGROUND on a transient editor. Only [reversingClipId] marks the
+     *    clip「倒放中」on the timeline. When materialization finishes we [commit] the
+     *    reversed flag against the CURRENT project, so the preview auto-swaps to
+     *    backward playback with one undo entry.
+     * No-op on a still (Text / Image / Freeze) — nothing to reverse.
+     */
+    private fun onReverse() {
+        val st = _state.value
+        val clip = st.selectedClip?.takeIf { !it.isStill }
+            ?: run { _state.update { it.copy(message = "请先选择一个视频片段") }; return }
+
+        if (clip.reversed) {
+            // Un-reverse: forward source is always present → normal commit + rebuild.
+            commit(st.project.apply(ProjectEdit.SetReversed(clip.id, false)))
+            return
+        }
+
+        // One background materialization at a time (the rest of the UI stays live).
+        if (st.reversingClipId != null) {
+            _state.update { it.copy(message = "有片段正在倒放，请稍候") }
+            return
+        }
+        // Materialize against a project where THIS clip is reversed, but keep the
+        // live model forward until it's ready (so any edit-driven rebuild meanwhile
+        // still prepares OK — the reversed clip has no rendition yet).
+        val reversedProject = st.project.apply(ProjectEdit.SetReversed(clip.id, true))
+        if (reversedProject === st.project) return   // reducer rejected it
+        val clipId = clip.id
+        val gen = ++reverseGen   // token so a cancelled/superseded onDone is ignored
+        _state.update {
+            it.copy(reversingClipId = clipId, reverseProgress = 0f)
+        }
+        val started = engine.materializeReversals(
+            reversedProject,
+            onProgress = { p ->
+                // Only the live task drives the pill (a stale one was cancelled).
+                if (gen == reverseGen) {
+                    _state.update { it.copy(reverseProgress = p.toFloat().coerceIn(0f, 1f)) }
+                }
+            },
+            onDone = { success, message ->
+                // Fired on the native notify thread; hop to the main scope to touch
+                // the editor + drive the auto-swap (mirrors onExportDone).
+                viewModelScope.launch {
+                    // A cancel / newer task superseded this one: it already owns and
+                    // released the transient editor, so do nothing here.
+                    if (gen != reverseGen) return@launch
+                    engine.releaseReverseEditor()
+                    _state.update { it.copy(reversingClipId = null, reverseProgress = 0f) }
+                    if (!success) {
+                        _state.update { it.copy(message = "倒放失败: $message") }
+                        return@launch
+                    }
+                    // Auto-swap: flip the clip reversed against the CURRENT project
+                    // (it may have been trimmed / moved meanwhile — source_uri, and
+                    // thus the cached rendition, is unchanged). Skip if it's gone or
+                    // already reversed. commit() debounce-rebuilds → prepare finds
+                    // the rendition → the preview plays it backwards.
+                    val cur = _state.value.project
+                    val live = cur.findClip(clipId)
+                    if (live != null && !live.isStill && !live.reversed) {
+                        commit(cur.apply(ProjectEdit.SetReversed(clipId, true)))
+                    }
+                }
+            },
+        )
+        if (!started) {
+            _state.update { it.copy(reversingClipId = null, reverseProgress = 0f, message = "倒放启动失败") }
+        }
+    }
+
+    /**
+     * Cancel the in-flight background reverse task (剪映 任务面板的 ✕). Bumps
+     * [reverseGen] so the in-flight onProgress/onDone become stale no-ops, releases
+     * the transient editor (which cancels native materialization), and clears the
+     * pill. The live clip was never flipped, so nothing to roll back.
+     */
+    private fun onCancelReverse() {
+        if (_state.value.reversingClipId == null) return
+        reverseGen++
+        engine.releaseReverseEditor()
+        _state.update { it.copy(reversingClipId = null, reverseProgress = 0f, message = "已取消倒放") }
     }
 
     private fun onDelete() {

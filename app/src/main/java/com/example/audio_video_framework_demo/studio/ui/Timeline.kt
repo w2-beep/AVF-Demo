@@ -768,7 +768,7 @@ fun Timeline(
             state.project.mainVideoTrack?.let { vt ->
                 for (clip in vt.sortedClips) {
                     val dx = if (clip.id == dragging) dragOffsetPx else 0f
-                    drawClipBlock(this, clip, usToX(clip.timelineStartUs) + dx, clip.timelineDurationUs * pxPerUs, videoTop, videoPx, state.selectedClipId == clip.id, thumbnails, engineOwnsThumbs = true)
+                    drawClipBlock(this, clip, usToX(clip.timelineStartUs) + dx, clip.timelineDurationUs * pxPerUs, videoTop, videoPx, state.selectedClipId == clip.id, thumbnails, engineOwnsThumbs = true, reversing = state.reversingClipId == clip.id)
                 }
             }
             if (selTrackKind == TrackKind.Video) {
@@ -835,7 +835,7 @@ fun Timeline(
                             // the engine pixels show through the transparent Canvas —
                             // EXCEPT the lifted clip, which is drawn as a tint block so
                             // it stays visible following the finger during a move.
-                            drawClipBlock(this, clip, leftX, w, drawTop, textRowPx, state.selectedClipId == clip.id, thumbnails, engineOwnsThumbs = !isDragging)
+                            drawClipBlock(this, clip, leftX, w, drawTop, textRowPx, state.selectedClipId == clip.id, thumbnails, engineOwnsThumbs = !isDragging, reversing = state.reversingClipId == clip.id)
                         }
                     }
                 }
@@ -1322,6 +1322,7 @@ private fun drawClipBlock(
     scope: DrawScope, clip: EditClip, leftX: Float, widthPx: Float,
     top: Float, heightPx: Float, selected: Boolean, thumbnails: ThumbnailProvider,
     engineOwnsThumbs: Boolean = false,
+    reversing: Boolean = false,
 ) = with(scope) {
     if (leftX + widthPx < 0f || leftX > size.width) return@with
     // When the engine renders the filmstrip for this band (main video track), it
@@ -1342,6 +1343,18 @@ private fun drawClipBlock(
     }
     if (clip.speed != 1f) {
         drawRoundRectCompat(Color(0xCC000000), leftX + 6f, top + heightPx - 22f, 52f, 16f, 4f)
+    }
+    // 倒放 marker (剪映 倒放, avf ADR-0031): a small Accent pill in the clip's
+    // top-left so a reversed clip reads as reversed on the timeline at a glance.
+    // While the reversed rendition is materializing in the background (non-blocking),
+    // the pill is drawn as a hollow Accent outline (「倒放中」) and turns solid once
+    // the clip auto-swaps to reversed.
+    if (widthPx > 20f) {
+        if (clip.reversed) {
+            drawRoundRectCompat(StudioColors.Accent, leftX + 6f, top + 6f, 20f, 14f, 4f)
+        } else if (reversing) {
+            drawRoundRectCompat(StudioColors.Accent.copy(alpha = 0.5f), leftX + 6f, top + 6f, 20f, 14f, 4f, fill = false, stroke = 2f)
+        }
     }
     // NB: the selection frame is NOT drawn here. It is a live composable overlay
     // (frame border + trim handles) so a trim drag extends the WHOLE frame with

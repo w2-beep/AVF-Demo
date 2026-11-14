@@ -31,7 +31,8 @@ add_subdirectory(${AVF_ROOT_ABS} ${CMAKE_BINARY_DIR}/avf-build)
 # ----------------------------------------------------------------------------
 add_library(${CMAKE_PROJECT_NAME} SHARED
     native_player.cc
-    native_editor.cc)
+    native_editor.cc
+    native_capture.cc)
 
 target_compile_features(${CMAKE_PROJECT_NAME} PRIVATE cxx_std_17)
 

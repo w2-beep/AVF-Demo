@@ -4,6 +4,23 @@ plugins {
     alias(libs.plugins.kotlin.compose)
 }
 
+// The avf repo (sibling of this project) keeps git clones of every third-party
+// dep under avf/build-android/_deps/<name>-src, already pinned to the exact
+// revisions avf declares. Pointing CMake's FetchContent at them makes the
+// Android configure step fully offline (no GitHub clone through the proxy).
+// When the cache is missing we emit no override and fall back to a normal
+// `git clone`, so this never breaks a clean checkout.
+val avfRoot = rootProject.projectDir.parentFile.resolve("avf")
+val fetchContentSourceOverrides = listOf(
+    "freetype", "harfbuzz", "msdfgen",           // text stack
+    "oboe", "signalsmith_stretch", "signalsmith_linear", // android backend
+).mapNotNull { name ->
+    val srcDir = avfRoot.resolve("build-android/_deps/${name}-src")
+    if (srcDir.isDirectory)
+        "-DFETCHCONTENT_SOURCE_DIR_${name.uppercase()}=${srcDir.absolutePath}"
+    else null
+}
+
 android {
     namespace = "com.example.audio_video_framework_demo"
     compileSdk = 36
@@ -29,7 +46,7 @@ android {
                     "-DAVF_ROOT=${rootProject.projectDir.parentFile}/avf",
                     "-DAVF_BUILD_TESTS=OFF",
                     "-DCMAKE_POLICY_VERSION_MINIMUM=3.5"
-                )
+                ) + fetchContentSourceOverrides
                 cppFlags += "-std=c++17"
             }
         }

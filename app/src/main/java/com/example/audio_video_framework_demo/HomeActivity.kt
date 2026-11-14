@@ -6,6 +6,9 @@ import android.widget.Button
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import com.example.audio_video_framework_demo.shared.AppPermissions
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.util.Log
 
 /**
  * Launcher screen. Two buttons routing to the two demos:
@@ -55,6 +58,11 @@ class HomeActivity : AppCompatActivity() {
         findViewById<Button>(R.id.btn_home_studio).setOnClickListener {
             startActivity(Intent(this, com.example.audio_video_framework_demo.studio.StudioActivity::class.java))
         }
+        findViewById<Button>(R.id.btn_home_capture).setOnClickListener {
+            startActivity(Intent(this, CameraPreviewActivity::class.java))
+        }
+        
+        // runFaceDetectSmokeTest()
     }
 
     /** Open the "All files access" Settings page if not already granted. Opening

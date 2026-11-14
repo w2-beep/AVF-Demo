@@ -54,6 +54,10 @@
             android:exported="false" />
 
         <activity
+            android:name=".CameraPreviewActivity"
+            android:exported="false" />
+
+        <activity
             android:name=".studio.StudioActivity"
             android:exported="false"
             android:configChanges="orientation|screenSize|keyboardHidden"

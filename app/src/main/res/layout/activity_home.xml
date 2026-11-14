@@ -39,8 +39,17 @@
         android:id="@+id/btn_home_studio"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
+        android:layout_marginBottom="16dp"
         android:padding="16dp"
         android:text="Studio（剪映式）"
+        android:textSize="18sp" />
+
+    <Button
+        android:id="@+id/btn_home_capture"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:padding="16dp"
+        android:text="Camera Preview (采集) "
         android:textSize="18sp" />
 
 </LinearLayout>

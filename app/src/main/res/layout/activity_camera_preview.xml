@@ -1,0 +1,149 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Full-screen camera-style capture screen: the preview fills the whole
+     screen (center-crop, done in native present), controls float on top. -->
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="#000000"
+    tools:context=".CameraPreviewActivity">
+
+    <SurfaceView
+        android:id="@+id/preview_surface"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent" />
+
+    <!-- Top-left: landmark debug toggle -->
+    <ToggleButton
+        android:id="@+id/btn_landmarks"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_gravity="top|start"
+        android:layout_margin="16dp"
+        android:background="@drawable/bg_pill_scrim"
+        android:minWidth="0dp"
+        android:minHeight="0dp"
+        android:paddingHorizontal="16dp"
+        android:paddingVertical="8dp"
+        android:textAllCaps="false"
+        android:textColor="#FFFFFF"
+        android:textOff="关键点"
+        android:textOn="关键点·开"
+        android:textSize="12sp" />
+
+    <!-- Top-right: flip camera -->
+    <ImageButton
+        android:id="@+id/btn_flip_camera"
+        android:layout_width="48dp"
+        android:layout_height="48dp"
+        android:layout_gravity="top|end"
+        android:layout_margin="16dp"
+        android:background="@drawable/bg_circle_scrim"
+        android:contentDescription="翻转相机"
+        android:padding="10dp"
+        android:scaleType="fitCenter"
+        android:src="@drawable/ic_flip_camera" />
+
+    <!-- Top-center: small status line (debug/telemetry) -->
+    <TextView
+        android:id="@+id/capture_status"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_gravity="top|center_horizontal"
+        android:layout_marginTop="20dp"
+        android:text="idle"
+        android:textColor="#CCFFFFFF"
+        android:textSize="11sp"
+        android:typeface="monospace" />
+
+    <!-- Bottom control stack -->
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_gravity="bottom"
+        android:orientation="vertical"
+        android:paddingHorizontal="20dp"
+        android:paddingBottom="36dp">
+
+        <!-- Intensity slider (only visible for face effects) -->
+        <LinearLayout
+            android:id="@+id/intensity_row"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginBottom="16dp"
+            android:gravity="center_vertical"
+            android:orientation="horizontal"
+            android:visibility="gone">
+
+            <TextView
+                android:id="@+id/intensity_label"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="强度 100%"
+                android:textColor="#FFFFFF"
+                android:textSize="12sp"
+                android:typeface="monospace" />
+
+            <SeekBar
+                android:id="@+id/intensity_seek"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="12dp"
+                android:layout_weight="1"
+                android:max="200"
+                android:progress="100" />
+        </LinearLayout>
+
+        <!-- Current effect name -->
+        <TextView
+            android:id="@+id/effect_name"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_gravity="center_horizontal"
+            android:layout_marginBottom="18dp"
+            android:background="@drawable/bg_pill_scrim"
+            android:paddingHorizontal="18dp"
+            android:paddingVertical="6dp"
+            android:text="无特效"
+            android:textColor="#FFFFFF"
+            android:textSize="14sp" />
+
+        <!-- Record row: prev effect | shutter | next effect -->
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:gravity="center"
+            android:orientation="horizontal">
+
+            <ImageButton
+                android:id="@+id/btn_prev_effect"
+                android:layout_width="52dp"
+                android:layout_height="52dp"
+                android:background="@drawable/bg_circle_scrim"
+                android:contentDescription="上一个特效"
+                android:padding="8dp"
+                android:scaleType="fitCenter"
+                android:src="@drawable/ic_chevron_left" />
+
+            <ImageButton
+                android:id="@+id/btn_record"
+                android:layout_width="76dp"
+                android:layout_height="76dp"
+                android:layout_marginHorizontal="36dp"
+                android:background="@android:color/transparent"
+                android:contentDescription="录制"
+                android:scaleType="fitCenter"
+                android:src="@drawable/shutter_idle" />
+
+            <ImageButton
+                android:id="@+id/btn_next_effect"
+                android:layout_width="52dp"
+                android:layout_height="52dp"
+                android:background="@drawable/bg_circle_scrim"
+                android:contentDescription="下一个特效"
+                android:padding="8dp"
+                android:scaleType="fitCenter"
+                android:src="@drawable/ic_chevron_right" />
+        </LinearLayout>
+    </LinearLayout>
+</FrameLayout>

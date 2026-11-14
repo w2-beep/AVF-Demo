@@ -12,12 +12,16 @@
 #include <android/native_window.h>
 #include <android/native_window_jni.h>
 
+#include <GLES3/gl3.h>
 #include <algorithm>
 #include <cstdint>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <vector>
+#include <chrono>
+#include <cstdio>
+#include <optional>
 
 #include "avf/api/editor.h"
 #include "avf/core/clock_time.h"
@@ -25,6 +29,7 @@
 #include "avf/core/logger.h"
 #include "avf/core/result.h"
 #include "avf/platforms/android/android_jvm.h"
+#include "avf/platforms/android/face_landmark_detector.h"
 
 namespace {
 
@@ -1628,6 +1633,215 @@ JNI_FN(jobjectArray, nativeAvailableTransitions)(JNIEnv* env, jclass /*clazz*/) 
         env->DeleteLocalRef(s);
     }
     return arr;
+}
+
+// --- Face-landmark bring-up smoke test (ADR-0049) -------------------------
+
+// Builds the LiteRT face-landmark detector from the model bytes, then runs a
+// handful of inferences on a synthetic gray frame to confirm on-device that the
+// GPU stack loads and runs. Watch logcat "AVF-Face" for the LiteRT init/backend
+// lines; the returned string carries input size + cold/warm per-call latency so
+// the Kotlin side can surface it. A synthetic gray frame has no face, so
+// "face=no(gray)" is expected - this test validates load + run + decode timing,
+// not detection quality. Static (jclass): no Editor instance needed.
+JNI_FN(jstring, nativeFaceDetectSmokeTest)(JNIEnv* env, jclass /*clazz*/,
+                                           jbyteArray jbytes) {
+    auto report = [&](const std::string& msg) {
+        LOGI("face smoke: %s", msg.c_str());
+        return env->NewStringUTF(msg.c_str());
+    };
+    if (!jbytes) return report("FAIL: no model bytes");
+    const jsize n = env->GetArrayLength(jbytes);
+    if (n <= 0) return report("FAIL: empty model");
+    std::vector<uint8_t> bytes(static_cast<size_t>(n));
+    env->GetByteArrayRegion(jbytes, 0, n, reinterpret_cast<jbyte*>(bytes.data()));
+
+    auto det = avf::android::FaceLandmarkDetector::create(bytes.data(), bytes.size());
+    if (!det) return report("FAIL: detector create failed (see AVF-Face log)");
+
+    const int side = det->input_size();
+    if (side <= 0) return report("FAIL: bad input size");
+    std::vector<float> gray(static_cast<size_t>(side) * side * 3, 0.5f);
+
+    constexpr int kRuns = 20;
+    double cold_ms = 0.0;
+    double warm_min_ms = 1e9;
+    double warm_sum_ms = 0.0;
+    int warm_n = 0;
+    size_t last_count = 0;
+    bool got_face = false;
+    for (int i = 0; i < kRuns; ++i) {
+        const auto t0 = std::chrono::steady_clock::now();
+        auto res = det->detect(gray.data(), side, side);
+        const auto t1 = std::chrono::steady_clock::now();
+        const double ms =
+            std::chrono::duration<double, std::milli>(t1 - t0).count();
+        if (i == 0) {
+            cold_ms = ms;
+        } else {
+            warm_min_ms = std::min(warm_min_ms, ms);
+            warm_sum_ms += ms;
+            ++warm_n;
+        }
+        if (res) {
+            got_face = true;
+            last_count = res->size();
+        }
+    }
+    const double warm_avg_ms = warm_n > 0 ? warm_sum_ms / warm_n : 0.0;
+
+    char buf[320];
+    std::snprintf(buf, sizeof(buf),
+                  "OK input=%dx%d cold=%.2fms warm_avg=%.2fms warm_min=%.2fms "
+                  "face=%s landmarks=%zu",
+                  side, side, cold_ms, warm_avg_ms, warm_min_ms,
+                  got_face ? "yes" : "no(gray)", last_count);
+    return report(buf);
+}
+
+// Real-image variant of the bring-up smoke test (ADR-0049): runs the detector on
+// a pre-cropped, normalized RGB face image (`rgb` = side*side*3 floats in [0,1],
+// row-major NHWC) supplied by the Kotlin side (a face crop of a real photo). It
+// proves decode end-to-end: a positive face-presence gate plus 468 landmarks
+// whose (x,y) fall inside the [0,1] ROI frame. Returns a summary with the
+// landmark count, bounding box, and a couple of sample points.
+JNI_FN(jstring, nativeFaceDetectOnRgb)(JNIEnv* env, jclass /*clazz*/,
+                                       jbyteArray jmodel, jfloatArray jrgb,
+                                       jint jside) {
+    auto report = [&](const std::string& msg) {
+        LOGI("face real: %s", msg.c_str());
+        return env->NewStringUTF(msg.c_str());
+    };
+    if (!jmodel || !jrgb) return report("FAIL: null args");
+    const jsize mn = env->GetArrayLength(jmodel);
+    const jsize rn = env->GetArrayLength(jrgb);
+    const int side = jside;
+    if (mn <= 0 || side <= 0 || rn != side * side * 3) {
+        return report("FAIL: bad sizes");
+    }
+
+    std::vector<uint8_t> model(static_cast<size_t>(mn));
+    env->GetByteArrayRegion(jmodel, 0, mn, reinterpret_cast<jbyte*>(model.data()));
+    std::vector<float> rgb(static_cast<size_t>(rn));
+    env->GetFloatArrayRegion(jrgb, 0, rn, rgb.data());
+
+    auto det = avf::android::FaceLandmarkDetector::create(model.data(), model.size());
+    if (!det) return report("FAIL: detector create failed");
+    if (det->input_size() != side) return report("FAIL: input size mismatch");
+
+    const auto t0 = std::chrono::steady_clock::now();
+    auto res = det->detect(rgb.data(), side, side);
+    const auto t1 = std::chrono::steady_clock::now();
+    const double ms =
+        std::chrono::duration<double, std::milli>(t1 - t0).count();
+
+    if (!res) {
+        char buf[128];
+        std::snprintf(buf, sizeof(buf),
+                      "ran OK but no face / low presence (detect=%.2fms)", ms);
+        return report(buf);
+    }
+
+    float minx = 1e9f, miny = 1e9f, maxx = -1e9f, maxy = -1e9f;
+    for (const auto& lm : *res) {
+        minx = std::min(minx, lm.x);
+        maxx = std::max(maxx, lm.x);
+        miny = std::min(miny, lm.y);
+        maxy = std::max(maxy, lm.y);
+    }
+    const auto& p0 = (*res)[0];
+    char buf[320];
+    std::snprintf(buf, sizeof(buf),
+                  "FACE landmarks=%zu x[%.3f,%.3f] y[%.3f,%.3f] "
+                  "p0=(%.3f,%.3f,%.3f) detect=%.2fms",
+                  res->size(), minx, maxx, miny, maxy, p0.x, p0.y, p0.z, ms);
+    return report(buf);
+}
+
+// GPU texture-in bring-up (ADR-0049): uploads the pre-cropped face RGB once into
+// a GL_TEXTURE_2D (in the detector's shared context), then loops the texture->
+// SSBO compute preprocess + on-GPU inference, so we measure the true zero-CPU-
+// upload steady-state path and confirm it decodes the same landmarks as the CPU
+// path. `rgb` = side*side*3 floats in [0,1], NHWC. Must run on a thread whose
+// current context shares with the detector's (the create() call makes it so).
+JNI_FN(jstring, nativeFaceDetectViaTexture)(JNIEnv* env, jclass /*clazz*/,
+                                            jbyteArray jmodel, jfloatArray jrgb,
+                                            jint jside) {
+    auto report = [&](const std::string& msg) {
+        LOGI("face tex: %s", msg.c_str());
+        return env->NewStringUTF(msg.c_str());
+    };
+    if (!jmodel || !jrgb) return report("FAIL: null args");
+    const jsize mn = env->GetArrayLength(jmodel);
+    const jsize rn = env->GetArrayLength(jrgb);
+    const int side = jside;
+    if (mn <= 0 || side <= 0 || rn != side * side * 3) {
+        return report("FAIL: bad sizes");
+    }
+
+    std::vector<uint8_t> model(static_cast<size_t>(mn));
+    env->GetByteArrayRegion(jmodel, 0, mn, reinterpret_cast<jbyte*>(model.data()));
+    std::vector<float> rgb(static_cast<size_t>(rn));
+    env->GetFloatArrayRegion(jrgb, 0, rn, rgb.data());
+
+    auto det = avf::android::FaceLandmarkDetector::create(model.data(), model.size());
+    if (!det) return report("FAIL: detector create failed");
+    if (det->input_size() != side) return report("FAIL: input size mismatch");
+
+    // Upload the RGB once into a side x side float texture (NEAREST: we sample
+    // exact texel centers, so no float-linear extension is needed).
+    GLuint tex = 0;
+    glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB32F, side, side, 0, GL_RGB, GL_FLOAT,
+                 rgb.data());
+    glBindTexture(GL_TEXTURE_2D, 0);
+    if (glGetError() != GL_NO_ERROR) {
+        glDeleteTextures(1, &tex);
+        return report("FAIL: texture upload");
+    }
+
+    constexpr int kRuns = 20;
+    double cold_ms = 0.0, warm_min_ms = 1e9, warm_sum_ms = 0.0;
+    int warm_n = 0;
+    std::optional<avf::LandmarkSet> last;
+    for (int i = 0; i < kRuns; ++i) {
+        const auto t0 = std::chrono::steady_clock::now();
+        auto res = det->detect_texture(tex, side, side);
+        const auto t1 = std::chrono::steady_clock::now();
+        const double ms =
+            std::chrono::duration<double, std::milli>(t1 - t0).count();
+        if (i == 0) {
+            cold_ms = ms;
+        } else {
+            warm_min_ms = std::min(warm_min_ms, ms);
+            warm_sum_ms += ms;
+            ++warm_n;
+        }
+        if (res) last = std::move(res);
+    }
+    glDeleteTextures(1, &tex);
+
+    if (!last) return report("ran OK but no face / low presence");
+    float minx = 1e9f, miny = 1e9f, maxx = -1e9f, maxy = -1e9f;
+    for (const auto& lm : *last) {
+        minx = std::min(minx, lm.x);
+        maxx = std::max(maxx, lm.x);
+        miny = std::min(miny, lm.y);
+        maxy = std::max(maxy, lm.y);
+    }
+    const double warm_avg_ms = warm_n > 0 ? warm_sum_ms / warm_n : 0.0;
+    char buf[320];
+    std::snprintf(buf, sizeof(buf),
+                  "FACE landmarks=%zu x[%.3f,%.3f] y[%.3f,%.3f] "
+                  "cold=%.2fms warm_avg=%.2fms warm_min=%.2fms",
+                  last->size(), minx, maxx, miny, maxy, cold_ms, warm_avg_ms,
+                  warm_min_ms);
+    return report(buf);
 }
 
 }  // extern "C"

@@ -873,6 +873,46 @@ fun Timeline(
                 }
             }
 
+            // Selection border - drawn on the Canvas (not a Compose Box) so it
+            // extends freely past the parent's maxWidth when clip > screen.
+            val selBorder = state.selectedClip
+            if (selBorder != null && dragging == null) {
+                val selTrack = state.project.trackOf(selBorder.id)
+                val (sTop, sH) = rowOf(selBorder, selTrack, videoTop, videoPx, textTopScreen, textRowPx, overlayLanes)
+                val underVideo = selTrack?.kind?.isOverlayLane == true && sTop < scrollTopPx
+                if (!underVideo) {
+                    val hW = with(density) { HandleW.toPx() }
+                    val seal = with(density) { 2.dp.toPx() }
+                    val bLeft = usToX(selBorder.timelineStartUs) + trimLeftPx
+                    val bW = (selBorder.timelineDurationUs * pxPerUs + trimRightPx - trimLeftPx)
+                        .coerceAtLeast(hW)
+                    val fLeft = bLeft - hW + seal
+                    val fW = bW + 2f * (hW - seal)
+                    val cR = with(density) { 2.dp.toPx() }
+                    val sW = with(density) { 2.dp.toPx() }
+                    drawRoundRectCompat(StudioColors.SelectionBorder, fLeft, sTop, fW, sH, cR, fill = false, stroke = sW)
+                }
+            }
+
+            // Effect segment selection border.
+            state.selectedEffect?.let { selFx ->
+                val hW = with(density) { HandleW.toPx() }
+                val seal = with(density) { 2.dp.toPx() }
+                val fxStep = textRowPx + LANE_GAP_PX
+                val fxBase = textTopScreen + overlayLanes.size * fxStep
+                val effTop = fxBase + selFx.laneIndex * fxStep + fxMoveY
+                val fxMinW = com.example.audio_video_framework_demo.studio.model
+                    .ProjectEdit.EFFECT_MIN_US * pxPerUs
+                val bLeft = usToX(selFx.startUs) + fxTrimLeftPx + fxMovePx
+                val bW = (selFx.durationUs * pxPerUs + fxTrimRightPx - fxTrimLeftPx)
+                    .coerceAtLeast(fxMinW)
+                val fLeft = bLeft - hW + seal
+                val fW = bW + 2f * (hW - seal)
+                val cR = with(density) { 2.dp.toPx() }
+                val sW = with(density) { 2.dp.toPx() }
+                drawRoundRectCompat(StudioColors.SelectionBorder, fLeft, effTop, fW, textRowPx, cR, fill = false, stroke = sW)
+            }
+
             // Fixed center playhead (pinned, on top of everything).
             drawRect(
                 color = StudioColors.Playhead,
@@ -956,20 +996,13 @@ fun Timeline(
             // and the frame no longer wraps the whole thumbnail (剪映 uses a subtle
             // radius). ~2dp gives a crisp near-square frame that fully covers the edge.
             val cornerR = 2.dp
-            val frameShape = RoundedCornerShape(cornerR)
             // Left/right handle bars round only their OUTER corners.
             val leftHandleShape = RoundedCornerShape(topStart = cornerR, bottomStart = cornerR)
             val rightHandleShape = RoundedCornerShape(topEnd = cornerR, bottomEnd = cornerR)
 
-            // White frame border spanning the whole selection (left handle → strip →
-            // right handle). Top/bottom read as thin white lines over the strip; the
-            // left/right vertical sides sit under the opaque handle bars.
-            Box(
-                Modifier
-                    .offset { IntOffset(selLeft.roundToInt(), selTop.roundToInt()) }
-                    .size(with(density) { selWidth.toDp() }, selHdp)
-                    .border(2.dp, StudioColors.SelectionBorder, frameShape),
-            )
+            // White frame border is drawn on the Canvas (not a Compose Box) so it
+            // is NOT constrained by the parent's maxWidth when the clip is wider
+            // than the screen.
 
             // Left trim handle — OUTSIDE the strip's left edge, overlapping sealPx in.
             Box(
@@ -1064,17 +1097,11 @@ fun Timeline(
             val selLeft = left - handleWpx + sealPx
             val selWidth = width + 2f * (handleWpx - sealPx)
             val cornerR = 2.dp
-            val frameShape = RoundedCornerShape(cornerR)
             val leftHandleShape = RoundedCornerShape(topStart = cornerR, bottomStart = cornerR)
             val rightHandleShape = RoundedCornerShape(topEnd = cornerR, bottomEnd = cornerR)
             val fxKey = arrayOf<Any?>(selFx.id, pps, selFx.startUs, selFx.durationUs, selFx.laneIndex)
 
-            Box(
-                Modifier
-                    .offset { IntOffset(selLeft.roundToInt(), effTop.roundToInt()) }
-                    .size(with(density) { selWidth.toDp() }, rowHdp)
-                    .border(2.dp, StudioColors.SelectionBorder, frameShape),
-            )
+            // Effect border is drawn on the Canvas (same reason as clip border).
 
             // Body-move: LONG-PRESS then drag the segment interior to reposition it
             // along the lane (X, 拖动整段) AND across lanes (Y, 长按跨轨移动) — unified

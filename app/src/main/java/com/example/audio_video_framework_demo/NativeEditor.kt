@@ -831,5 +831,47 @@ class NativeEditor {
 
         @JvmStatic
         private external fun nativeAvailableTransitions(): Array<String>
+
+        @JvmStatic
+        private external fun nativeFaceDetectSmokeTest(model: ByteArray): String
+
+        @JvmStatic
+        private external fun nativeFaceDetectOnRgb(
+            model: ByteArray, rgb: FloatArray, side: Int,
+        ): String
+
+        @JvmStatic
+        private external fun nativeFaceDetectViaTexture(
+            model: ByteArray, rgb: FloatArray, side: Int,
+        ): String
+        
+        /**
+        * Face-landmark bring-up smoke test (ADR-0049). [model] is the raw
+        * `face_landmark.tflite` bytes (e.g. from an APK asset). Builds the
+        * LiteRT GPU detector and runs a few inferences on a synthetic frame;
+        * returns a human-readable summary (input size + cold/warm latency).
+        * Watch logcat tag "AVF-Face" for LiteRT init/backend details.
+        */
+        @JvmStatic
+        fun faceDetectSmokeTest(model: ByteArray): String =
+            nativeFaceDetectSmokeTest(model)
+
+        /**
+        * Real-image bring-up check (ADR-0049): [rgb] is a pre-cropped face image,
+        * [side]x[side]x3 floats in [0,1] (row-major NHWC). Returns a summary with
+        * the landmark count + bounding box, confirming decode on real data.
+        */
+        @JvmStatic
+        fun faceDetectOnRgb(model: ByteArray, rgb: FloatArray, side: Int): String =
+            nativeFaceDetectOnRgb(model, rgb, side)
+
+        /**
+        * GPU texture-in bring-up (ADR-0049): uploads [rgb] once to a GL texture,
+        * then loops the compute-shader preprocess + on-GPU inference. Returns a
+        * summary with landmark count/bbox and cold/warm latency.
+        */
+        @JvmStatic
+        fun faceDetectViaTexture(model: ByteArray, rgb: FloatArray, side: Int): String =
+            nativeFaceDetectViaTexture(model, rgb, side)
     }
 }

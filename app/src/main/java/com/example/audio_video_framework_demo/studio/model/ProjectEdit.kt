@@ -3,6 +3,7 @@ package com.example.audio_video_framework_demo.studio.model
 import com.example.audio_video_framework_demo.studio.model.EditProject.Companion.MAIN_VIDEO_TRACK
 import com.example.audio_video_framework_demo.studio.model.EditProject.Companion.OVERLAY_TRACK_PREFIX
 import com.example.audio_video_framework_demo.studio.model.EditProject.Companion.TEXT_TRACK_PREFIX
+import kotlin.math.roundToLong
 
 /**
  * The pure editing vocabulary (MVI, ADR-0001). Each [ProjectEdit] maps to one
@@ -198,38 +199,67 @@ sealed interface ProjectEdit {
     }
 }
 
-fun EditProject.apply(edit: ProjectEdit): EditProject = when (edit) {
-    is ProjectEdit.Import -> applyImport(edit)
-    is ProjectEdit.Split -> applySplit(edit)
-    is ProjectEdit.Delete -> applyDelete(edit)
-    is ProjectEdit.Move -> applyMove(edit)
-    is ProjectEdit.MoveToTrack -> applyMoveToTrack(edit)
-    is ProjectEdit.Trim -> applyTrim(edit)
-    is ProjectEdit.SetSpeed -> applySetSpeed(edit)
-    is ProjectEdit.SetReversed -> applySetReversed(edit)
-    is ProjectEdit.AddText -> applyAddText(edit)
-    is ProjectEdit.AddOverlay -> applyAddOverlay(edit)
-    is ProjectEdit.SetText -> applySetText(edit)
-    is ProjectEdit.SetTextAnim -> applySetTextAnim(edit)
-    is ProjectEdit.SetTextStyle -> applySetTextStyle(edit)
-    is ProjectEdit.SetTransform -> applySetTransform(edit)
-    is ProjectEdit.SetKeyframes -> applySetKeyframes(edit)
-    is ProjectEdit.SetOpacity -> applySetOpacity(edit)
-    is ProjectEdit.Freeze -> applyFreeze(edit)
-    is ProjectEdit.AddTransition -> applyAddTransition(edit)
-    is ProjectEdit.RemoveTransition -> applyRemoveTransition(edit)
-    is ProjectEdit.SetCanvasSize -> applySetCanvasSize(edit)
-    is ProjectEdit.AddEffect -> applyAddEffect(edit)
-    is ProjectEdit.MoveEffect -> applyMoveEffect(edit)
-    is ProjectEdit.TrimEffect -> applyTrimEffect(edit)
-    is ProjectEdit.SetEffect -> applySetEffect(edit)
-    is ProjectEdit.SetEffectIntensity -> applySetEffectIntensity(edit)
-    is ProjectEdit.DeleteEffect -> applyDeleteEffect(edit)
-    is ProjectEdit.DuplicateEffect -> applyDuplicateEffect(edit)
-    is ProjectEdit.SplitEffect -> applySplitEffect(edit)
+fun EditProject.apply(edit: ProjectEdit): EditProject {
+    val next = when (edit) {
+        is ProjectEdit.Import -> applyImport(edit)
+        is ProjectEdit.Split -> applySplit(edit)
+        is ProjectEdit.Delete -> applyDelete(edit)
+        is ProjectEdit.Move -> applyMove(edit)
+        is ProjectEdit.MoveToTrack -> applyMoveToTrack(edit)
+        is ProjectEdit.Trim -> applyTrim(edit)
+        is ProjectEdit.SetSpeed -> applySetSpeed(edit)
+        is ProjectEdit.SetReversed -> applySetReversed(edit)
+        is ProjectEdit.AddText -> applyAddText(edit)
+        is ProjectEdit.AddOverlay -> applyAddOverlay(edit)
+        is ProjectEdit.SetText -> applySetText(edit)
+        is ProjectEdit.SetTextAnim -> applySetTextAnim(edit)
+        is ProjectEdit.SetTextStyle -> applySetTextStyle(edit)
+        is ProjectEdit.SetTransform -> applySetTransform(edit)
+        is ProjectEdit.SetKeyframes -> applySetKeyframes(edit)
+        is ProjectEdit.SetOpacity -> applySetOpacity(edit)
+        is ProjectEdit.Freeze -> applyFreeze(edit)
+        is ProjectEdit.AddTransition -> applyAddTransition(edit)
+        is ProjectEdit.RemoveTransition -> applyRemoveTransition(edit)
+        is ProjectEdit.SetCanvasSize -> applySetCanvasSize(edit)
+        is ProjectEdit.AddEffect -> applyAddEffect(edit)
+        is ProjectEdit.MoveEffect -> applyMoveEffect(edit)
+        is ProjectEdit.TrimEffect -> applyTrimEffect(edit)
+        is ProjectEdit.SetEffect -> applySetEffect(edit)
+        is ProjectEdit.SetEffectIntensity -> applySetEffectIntensity(edit)
+        is ProjectEdit.DeleteEffect -> applyDeleteEffect(edit)
+        is ProjectEdit.DuplicateEffect -> applyDuplicateEffect(edit)
+        is ProjectEdit.SplitEffect -> applySplitEffect(edit)
+    }
+    return if (next === this) this else next.normalizeToGrid()
 }
 
 // --- helpers ---------------------------------------------------------------
+
+fun EditProject.normalizeToGrid(): EditProject {
+    val fps = projectFps.coerceAtLeast(1)
+    val minFxDur = TimelineGrid.quantizeDurationUs(ProjectEdit.EFFECT_MIN_US, fps)
+    val normTracks = tracks.map { track ->
+        val normClips = if (track.kind == TrackKind.Video) {
+            packGapless(track.clips.map { c ->
+                if (c.isStill) c.copy(stillDurationUs = TimelineGrid.quantizeDurationUs(c.stillDurationUs, fps))
+                else c
+            })
+        } else {
+            track.clips.map { it.snapToGrid(fps) }
+        }
+        val normTx = TransitionMath.reconcile(normClips, track.transitions)
+        if (normClips == track.clips && normTx == track.transitions) track
+        else track.copy(clips = normClips, transitions = normTx)
+    }
+    val normEffects = effectSegments.map { s ->
+        val st = TimelineGrid.snapUs(s.startUs.coerceAtLeast(0L), fps)
+        val dur = TimelineGrid.quantizeDurationUs(s.durationUs, fps).coerceAtLeast(minFxDur)
+        if (st == s.startUs && dur == s.durationUs) s
+        else s.copy(startUs = st, durationUs = dur)
+    }
+    if (normTracks == tracks && normEffects == effectSegments) return this
+    return copy(tracks = normTracks, effectSegments = normEffects)
+}
 
 /**
  * Return a copy of this project with [transform] applied to clip [clipId]
@@ -252,6 +282,18 @@ private fun packGapless(clips: List<EditClip>): List<EditClip> {
         val placed = c.copy(timelineStartUs = cursor)
         cursor += placed.timelineDurationUs
         placed
+    }
+}
+
+private fun EditClip.snapToGrid(fps: Int): EditClip {
+    val snappedStart = TimelineGrid.snapUs(timelineStartUs.coerceAtLeast(0L), fps)
+    return if (isStill) {
+        copy(
+            timelineStartUs = snappedStart,
+            stillDurationUs = TimelineGrid.quantizeDurationUs(stillDurationUs, fps),
+        )
+    } else {
+        copy(timelineStartUs = snappedStart)
     }
 }
 
@@ -284,7 +326,7 @@ private fun EditProject.applyImport(edit: ProjectEdit.Import): EditProject {
 private fun EditProject.applySplit(edit: ProjectEdit.Split): EditProject {
     val track = trackOf(edit.clipId) ?: return this
     val c = track.clips.first { it.id == edit.clipId }
-    val at = edit.atTimelineUs.coerceIn(c.timelineStartUs + 1, c.timelineEndUs - 1)
+    val at = TimelineGrid.snapUs(edit.atTimelineUs, projectFps)
     if (at <= c.timelineStartUs || at >= c.timelineEndUs) return this
 
     val (left, right) = if (c.isStill) {
@@ -294,7 +336,10 @@ private fun EditProject.applySplit(edit: ProjectEdit.Split): EditProject {
             c.copy(id = edit.newClipId, timelineStartUs = at, stillDurationUs = rightDur)
     } else {
         val s = if (c.speed > 0f) c.speed.toDouble() else 1.0
-        val srcAtT = c.sourceInUs + ((at - c.timelineStartUs) * s).toLong()
+        val leftFrames = TimelineGrid.floorFrameIndex(at - c.timelineStartUs, projectFps)
+        val exactDeltaTNs = leftFrames * TimelineGrid.frameDurationNs(projectFps)
+        val srcAtT = (c.sourceInUs + ((exactDeltaTNs * s) / 1000.0).roundToLong())
+            .coerceIn(c.sourceInUs + 1L, (c.effectiveSourceOutUs - 1L).coerceAtLeast(c.sourceInUs + 1L))
         c.copy(sourceOutUs = srcAtT) to
             c.copy(
                 id = edit.newClipId,
@@ -317,11 +362,14 @@ private fun EditProject.applyFreeze(edit: ProjectEdit.Freeze): EditProject {
     // Freeze only makes sense on a forward media clip (a still has no frame to
     // freeze; a reversed clip's source mapping is mirrored — out of scope here).
     if (c.isStill || c.reversed) return this
-    val at = edit.atTimelineUs
+    val at = TimelineGrid.snapUs(edit.atTimelineUs, projectFps)
     if (at <= c.timelineStartUs || at >= c.timelineEndUs) return this
 
     val s = if (c.speed > 0f) c.speed.toDouble() else 1.0
-    val srcAtT = c.sourceInUs + ((at - c.timelineStartUs) * s).toLong()
+    val leftFrames = TimelineGrid.floorFrameIndex(at - c.timelineStartUs, projectFps)
+    val exactDeltaTNs = leftFrames * TimelineGrid.frameDurationNs(projectFps)
+    val srcAtT = (c.sourceInUs + ((exactDeltaTNs * s) / 1000.0).roundToLong())
+        .coerceIn(c.sourceInUs + 1L, (c.effectiveSourceOutUs - 1L).coerceAtLeast(c.sourceInUs + 1L))
     // left half plays up to the freeze point; the freeze holds srcAtT; the right
     // half resumes from srcAtT. Timeline positions are fixed up by repackGapless.
     val left = c.copy(sourceOutUs = srcAtT)
@@ -376,6 +424,7 @@ private fun EditProject.applyMoveToTrack(edit: ProjectEdit.MoveToTrack): EditPro
     if (src.id == edit.targetTrackId) return applyMove(ProjectEdit.Move(edit.clipId, edit.toTimelineUs))
     val clip = src.clips.first { it.id == edit.clipId }
         .copy(timelineStartUs = edit.toTimelineUs.coerceAtLeast(0L))
+        .snapToGrid(projectFps)
     val s = clip.timelineStartUs
     val e = clip.timelineEndUs
     val target = tracks.firstOrNull { it.id == edit.targetTrackId }
@@ -522,7 +571,7 @@ private fun EditProject.applySetOpacity(edit: ProjectEdit.SetOpacity): EditProje
 }
 
 private fun EditProject.applyAddText(edit: ProjectEdit.AddText): EditProject {
-    val clip = edit.clip
+    val clip = edit.clip.snapToGrid(projectFps)
     val s = clip.timelineStartUs
     val e = clip.timelineEndUs
     val textTracks = tracks.filter { it.kind == TrackKind.Text }
@@ -539,7 +588,7 @@ private fun EditProject.applyAddText(edit: ProjectEdit.AddText): EditProject {
 }
 
 private fun EditProject.applyAddOverlay(edit: ProjectEdit.AddOverlay): EditProject {
-    val clip = edit.clip
+    val clip = edit.clip.snapToGrid(projectFps)
     val s = clip.timelineStartUs
     val e = clip.timelineEndUs
     val overlayTracks = tracks.filter { it.kind == TrackKind.Overlay }
@@ -593,8 +642,9 @@ private fun EditProject.applySetCanvasSize(edit: ProjectEdit.SetCanvasSize): Edi
 // --- Effect Segments (特效段, avf ADR-0046 / demo ADR-0009) ---------------------
 
 private fun EditProject.applyAddEffect(edit: ProjectEdit.AddEffect): EditProject {
-    val start = edit.segment.startUs.coerceAtLeast(0L)
-    val dur = edit.segment.durationUs.coerceAtLeast(ProjectEdit.EFFECT_MIN_US)
+    val minDur = TimelineGrid.quantizeDurationUs(ProjectEdit.EFFECT_MIN_US, projectFps)
+    val start = TimelineGrid.snapUs(edit.segment.startUs.coerceAtLeast(0L), projectFps)
+    val dur = TimelineGrid.quantizeDurationUs(edit.segment.durationUs, projectFps).coerceAtLeast(minDur)
     // 剪映 auto-stack: lowest lane free at this time (a new lane if all busy).
     val lane = lowestFreeEffectLane(start, start + dur)
     val seg = edit.segment.copy(
@@ -672,12 +722,15 @@ private fun EditProject.applyDuplicateEffect(edit: ProjectEdit.DuplicateEffect):
 
 private fun EditProject.applySplitEffect(edit: ProjectEdit.SplitEffect): EditProject {
     val src = findEffectSegment(edit.id) ?: return this
+    val minDur = TimelineGrid.quantizeDurationUs(ProjectEdit.EFFECT_MIN_US, projectFps)
+    val at = TimelineGrid.snapUs(edit.atUs, projectFps)
     // The cut must be strictly inside and leave both halves ≥ the min length.
-    if (edit.atUs <= src.startUs || edit.atUs >= src.endUs) return this
-    if (edit.atUs - src.startUs < ProjectEdit.EFFECT_MIN_US) return this
-    if (src.endUs - edit.atUs < ProjectEdit.EFFECT_MIN_US) return this
-    val left = src.copy(durationUs = edit.atUs - src.startUs)
-    val right = src.copy(id = edit.newId, startUs = edit.atUs, durationUs = src.endUs - edit.atUs)
+    if (at <= src.startUs || at >= src.endUs) return this
+    val leftDur = TimelineGrid.quantizeDurationUs(at - src.startUs, projectFps)
+    val rightDur = TimelineGrid.quantizeDurationUs(src.endUs - at, projectFps)
+    if (leftDur < minDur || rightDur < minDur) return this
+    val left = src.copy(durationUs = leftDur)
+    val right = src.copy(id = edit.newId, startUs = at, durationUs = rightDur)
     // Preserve list position (z-order): replace the original in place with its
     // left half, then insert the right half immediately after it.
     val out = buildList {

@@ -1,6 +1,8 @@
 package com.example.audio_video_framework_demo.studio
 
 import com.example.audio_video_framework_demo.studio.model.EditProject
+import com.example.audio_video_framework_demo.studio.model.TimelineGrid
+
 
 /** A media file chosen for import (path already resolved by the picker).
  *  [width]/[height] are the DISPLAY pixel dimensions (rotation already applied);
@@ -62,6 +64,8 @@ data class StudioUiState(
     val message: String? = null,
 ) {
     val selectedClip get() = selectedClipId?.let { project.findClip(it) }
+    val gridPlayheadUs: Long
+        get() = TimelineGrid.snapUs(playheadUs, project.projectFps.coerceAtLeast(1))
     /** The Transition currently on the selected boundary, if any (else the panel
      *  shows 无 / lets the user add one). */
     val selectedBoundaryTransition

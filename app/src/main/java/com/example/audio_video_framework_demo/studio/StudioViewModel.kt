@@ -5,6 +5,7 @@ import android.os.SystemClock
 import android.view.Choreographer
 import android.view.Surface
 import androidx.lifecycle.AndroidViewModel
+import com.example.audio_video_framework_demo.NativeEditor
 import com.example.audio_video_framework_demo.shared.AvfLog
 import androidx.lifecycle.viewModelScope
 import com.example.audio_video_framework_demo.studio.engine.TimelineEngine
@@ -14,6 +15,7 @@ import com.example.audio_video_framework_demo.studio.model.EditProject
 import com.example.audio_video_framework_demo.studio.model.EffectCatalog
 import com.example.audio_video_framework_demo.studio.model.EffectSegment
 import com.example.audio_video_framework_demo.studio.model.ProjectEdit
+import com.example.audio_video_framework_demo.studio.model.TimelineGrid
 import com.example.audio_video_framework_demo.studio.model.TrackKind
 import com.example.audio_video_framework_demo.studio.model.apply
 import com.example.audio_video_framework_demo.studio.model.mapClip
@@ -114,12 +116,12 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
         engine.setFont(loadFontOrNull(app))
         engine.events = object : TimelineEngine.Events {
             override fun onFirstFrame() {
-                val durMs = engine.durationMs()
-                AvfLog.info(TAG, "onFirstFrame durMs=$durMs playhead=${_state.value.playheadUs}")
+                val durUs = engine.durationUs()
+                AvfLog.info(TAG, "onFirstFrame durUs=$durUs playhead=${_state.value.playheadUs}")
                 _state.update {
                     it.copy(
                         isRebuilding = false,
-                        durationUs = if (durMs > 0) durMs * 1000 else it.project.durationUs,
+                        durationUs = if (durUs > 0) durUs else it.project.durationUs,
                     )
                 }
             }
@@ -237,8 +239,8 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
             is EditorIntent.SetZoom -> _state.update { it.copy(pxPerSecond = intent.pxPerSecond.coerceIn(MIN_PPS, MAX_PPS)) }
             is EditorIntent.SetFilmstripView ->
                 engine.setFilmstripView(
-                    intent.visibleLoUs / 1000L,
-                    intent.visibleHiUs / 1000L,
+                    intent.visibleLoUs,
+                    intent.visibleHiUs,
                     intent.pxPerSecond.toDouble(),
                 )
             is EditorIntent.SetFilmstripAnchor -> engine.setFilmstripAnchor(intent.target, intent.centerUs)
@@ -297,7 +299,7 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
      *  ready to drag/scale (ADR-0003). */
     private fun onImportOverlay(sources: List<ImportSource>) {
         if (sources.isEmpty()) return
-        val at = _state.value.playheadUs
+        val at = _state.value.gridPlayheadUs
         var project = _state.value.project
         var firstId: String? = null
         for (s in sources) {
@@ -335,23 +337,25 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
 
     private fun onSplit() {
         val st = _state.value
-        val target = st.selectedClip?.takeIf { it.timelineStartUs < st.playheadUs && st.playheadUs < it.timelineEndUs }
-            ?: st.project.mainVideoTrack?.clips?.firstOrNull { it.timelineStartUs < st.playheadUs && st.playheadUs < it.timelineEndUs }
+        val ph = st.gridPlayheadUs
+        val target = st.selectedClip?.takeIf { it.timelineStartUs < ph && ph < it.timelineEndUs }
+            ?: st.project.mainVideoTrack?.clips?.firstOrNull { it.timelineStartUs < ph && ph < it.timelineEndUs }
         if (target == null) {
             _state.update { it.copy(message = "把播放头移到片段中间再分割") }
             return
         }
-        commit(st.project.apply(ProjectEdit.Split(target.id, st.playheadUs, nextClipId())))
+        commit(st.project.apply(ProjectEdit.Split(target.id, ph, nextClipId())))
     }
 
     private fun onFreeze() {
         val st = _state.value
+        val ph = st.gridPlayheadUs
         // Freeze the frame under the playhead in the clip it sits inside (the
         // selected one if it qualifies, else the main-track clip at the playhead).
         val target = st.selectedClip
-            ?.takeIf { !it.isStill && !it.reversed && it.timelineStartUs < st.playheadUs && st.playheadUs < it.timelineEndUs }
+            ?.takeIf { !it.isStill && !it.reversed && it.timelineStartUs < ph && ph < it.timelineEndUs }
             ?: st.project.mainVideoTrack?.clips?.firstOrNull {
-                !it.isStill && !it.reversed && it.timelineStartUs < st.playheadUs && st.playheadUs < it.timelineEndUs
+                !it.isStill && !it.reversed && it.timelineStartUs < ph && ph < it.timelineEndUs
             }
         if (target == null) {
             _state.update { it.copy(message = "把播放头移到视频片段中间再定格") }
@@ -362,7 +366,7 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
             st.project.apply(
                 ProjectEdit.Freeze(
                     clipId = target.id,
-                    atTimelineUs = st.playheadUs,
+                    atTimelineUs = ph,
                     freezeClipId = freezeId,
                     rightClipId = nextClipId(),
                     freezeDurationUs = DEFAULT_FREEZE_US,
@@ -549,7 +553,7 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
 
     private fun onAddText(text: String) {
         val st = _state.value
-        var clip = newTextClip(nextClipId(), text, st.playheadUs)
+        var clip = newTextClip(nextClipId(), text, st.gridPlayheadUs)
         // Best-effort: measure the rendered text box so the canvas selection box
         // hugs it (ADR-0003 demo Phase 2). Null when no editor/font yet — onSelect
         // backfills lazily after the next rebuild.
@@ -616,7 +620,7 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
             textSessionWasAdd = false
             sel.id
         } else {
-            val clip = newTextClip(nextClipId(), content, _state.value.playheadUs)
+            val clip = newTextClip(nextClipId(), content, _state.value.gridPlayheadUs)
             textTrackPlaced = true
             textSessionWasAdd = true
             setProject(_state.value.project.apply(ProjectEdit.AddText(clip)))
@@ -713,7 +717,7 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
             val leadInUs = 100_000L
             val playFromUs = (startUs - leadInUs).coerceAtLeast(0L)
             val actualLeadUs = startUs - playFromUs
-            engine.seekMs(playFromUs / 1000L, interactive = false)
+            engine.seekUs(playFromUs, interactive = false)
             guardPoll()
             _state.update { it.copy(playheadUs = playFromUs) }
             awaitSeekSettled(playFromUs)
@@ -726,7 +730,7 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /** Suspend until a just-issued paused seek to [targetUs] has actually landed on
-     *  the native timeline worker — i.e. positionMs() (tl_last_applied) converges to
+     *  the native timeline worker — i.e. positionUs() (tl_last_applied) converges to
      *  the target — or a short budget elapses. A paused seek is applied
      *  asynchronously; play() before it lands resumes from the stale prior position,
      *  which is what made the 文字→动画 entrance preview skip the animation. The
@@ -741,8 +745,8 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
         // 2.5s comfortably covers a cold decode while still bounding a genuine hang.
         val deadline = SystemClock.uptimeMillis() + 2500L
         while (SystemClock.uptimeMillis() < deadline) {
-            val posMs = engine.positionMs()
-            if (posMs >= 0 && kotlin.math.abs(posMs * 1000L - targetUs) <= tolUs) return
+            val posUs = engine.positionUs()
+            if (posUs >= 0 && kotlin.math.abs(posUs - targetUs) <= tolUs) return
             delay(16L)
         }
     }
@@ -925,19 +929,11 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
             }
         }
         val ph = _state.value.playheadUs
-        // The native worker composites the frame snapped DOWN to the project
-        // composition grid (k·frameUs), NOT the raw µs playhead. At a split the
-        // boundary clip.start sits between grid frames, so the grid frame just
-        // below the playhead still belongs to the PREVIOUS clip — selecting the
-        // right half then shows that clip's picture AND its transform ("content
-        // changed but position didn't"). Decide using the grid frame native will
-        // actually show, and seek to the first grid frame INSIDE the clip (+half
-        // a frame) so ms-truncation and grid-snapping both land within it.
-        val frameUs = 1_000_000L / _state.value.project.projectFps.coerceAtLeast(1)
-        val gridUs = (ph / frameUs) * frameUs
-        val needSeek = gridUs < clip.timelineStartUs || gridUs >= clip.timelineEndUs
-        val firstFrameUs = ((clip.timelineStartUs + frameUs - 1L) / frameUs) * frameUs
-        val into = (firstFrameUs + frameUs / 2L)
+        val frameUs = frameUs()
+        val gridUs = gridSnap(ph)
+        val clipStartGridUs = gridSnap(clip.timelineStartUs)
+        val needSeek = gridUs < clipStartGridUs || gridUs >= clip.timelineEndUs
+        val into = (clipStartGridUs + frameUs / 2L)
             .coerceAtMost((clip.timelineEndUs - 1L).coerceAtLeast(clip.timelineStartUs))
         if (needSeek) {
             onSeek(into, interactive = false)
@@ -1014,7 +1010,7 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
         val tx = newProject.mainVideoTrack?.transitionAfter(boundary)
         val idx = newProject.mainVideoTrack?.sortedClips?.indexOfFirst { it.id == boundary } ?: -1
         val pushed = tx != null && idx >= 0 &&
-            engine.setTransitionDuration(EditProject.MAIN_VIDEO_TRACK, idx, tx.durationUs / 1000L)
+            engine.setTransitionDurationUs(EditProject.MAIN_VIDEO_TRACK, idx, tx.durationUs)
         if (!pushed) scheduleLiveReconcile()
     }
 
@@ -1063,7 +1059,7 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
         val seg = EffectSegment(
             id = id,
             effectName = effectName,
-            startUs = _state.value.playheadUs,
+            startUs = _state.value.gridPlayheadUs,
             durationUs = ProjectEdit.EFFECT_DEFAULT_US,
             intensity = def.defaultIntensity,
         )
@@ -1128,7 +1124,7 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
         val cur = _state.value.project
         if (cur.findEffectSegment(id) == null) return
         val newId = nextEffectId()
-        val next = cur.apply(ProjectEdit.SplitEffect(id, newId, _state.value.playheadUs))
+        val next = cur.apply(ProjectEdit.SplitEffect(id, newId, _state.value.gridPlayheadUs))
         if (next == cur) return   // guard rejected the cut → no-op, no undo
         commit(next)
     }
@@ -1214,7 +1210,7 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
             _state.update { it.copy(playheadUs = playFromUs) }
             reconcileLive()
             if (!engine.isPrepared) return@launch
-            engine.seekMs(playFromUs / 1000L, interactive = false)
+            engine.seekUs(playFromUs, interactive = false)
             guardPoll()
             awaitSeekSettled(playFromUs)
             _state.update { it.copy(isPlaying = true) }
@@ -1253,10 +1249,8 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
 
     /** Snap an absolute timeline playhead DOWN to the composition frame grid —
      *  the frame native actually composites (see [onSelect]'s grid reasoning). */
-    private fun gridSnap(playheadUs: Long): Long {
-        val f = frameUs()
-        return (playheadUs / f) * f
-    }
+    private fun gridSnap(playheadUs: Long): Long =
+        TimelineGrid.snapUs(playheadUs, _state.value.project.projectFps)
 
     /** Index of the Keyframe sitting on the grid-snapped playhead (within half a
      *  frame), or null. Compared in timeline space so media/still both work. */
@@ -1279,7 +1273,7 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
 
     private fun onToggleKeyframe() {
         val clip = selected() ?: run { _state.update { it.copy(message = "先选择片段") }; return }
-        val ph = _state.value.playheadUs
+        val ph = gridSnap(_state.value.playheadUs)
         if (ph < clip.timelineStartUs || ph >= clip.timelineEndUs) {
             _state.update { it.copy(message = "把播放头移到该片段内再打关键帧") }
             return
@@ -1290,11 +1284,11 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
             // Removing the last one returns to a static clip; pin the current pose
             // so the picture holds instead of snapping back to identity.
             val staticXf = if (keys.isEmpty())
-                clip.evalAt(clip.keyframeAnchorAt(gridSnap(ph))) else null
+                clip.evalAt(clip.keyframeAnchorAt(ph)) else null
             AvfLog.info(TAG, "keyframe DELETE clip=${clip.id} idx=$existing remaining=${keys.size} ph=${ph}us")
             commit(_state.value.project.apply(ProjectEdit.SetKeyframes(clip.id, keys, staticXf)))
         } else {
-            val anchor = clip.keyframeAnchorAt(gridSnap(ph))
+            val anchor = clip.keyframeAnchorAt(ph)
             val s = clip.evalAt(anchor)  // current pose (static fields if first KF)
             val keys = upsertKeyframe(
                 clip.keyframes,
@@ -1373,7 +1367,7 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
                 rebuildNow()
                 // A warm reconcile preserves the native playhead (the end), so
                 // force the cursor back to 0 for replay before resuming.
-                engine.seekMs(0L, interactive = false)
+                engine.seekUs(0L, interactive = false)
                 engine.play()
                 _state.update { it.copy(isPlaying = true) }
                 scheduleFrame()
@@ -1387,22 +1381,24 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
 
     private fun onSeek(toUs: Long, interactive: Boolean) {
         previewJob?.cancel()
-        val clamped = toUs.coerceIn(0L, _state.value.durationUs.coerceAtLeast(0L))
+        val maxUs = _state.value.durationUs.coerceAtLeast(0L)
+        val clamped = toUs.coerceIn(0L, maxUs)
         // 剪映 behaviour: scrubbing the timeline while playing pauses immediately.
         if (interactive && _state.value.isPlaying) {
             engine.pause()
             _state.update { it.copy(isPlaying = false) }
         }
-        _state.update { it.copy(playheadUs = clamped) }
+        val settled = if (!interactive && clamped < maxUs) gridSnap(clamped) else clamped
+        _state.update { it.copy(playheadUs = settled) }
         if (!interactive) guardPoll()
-        engine.seekMs(clamped / 1000L, interactive)
+        engine.seekUs(settled, interactive)
     }
 
     private fun onStep(frames: Int) {
         if (!engine.isPrepared) return
         engine.step(frames)
-        val pos = engine.positionMs()
-        if (pos >= 0) _state.update { it.copy(playheadUs = pos * 1000L) }
+        val pos = engine.positionUs()
+        if (pos >= 0) _state.update { it.copy(playheadUs = pos) }
     }
 
     // --- export ----------------------------------------------------------
@@ -1501,9 +1497,8 @@ class StudioViewModel(app: Application) : AndroidViewModel(app) {
         var us = if (playBaseUs >= 0L) playBaseUs + (frameNanos - playBaseNanos) / 1000L else -1L
         val nowMs = SystemClock.uptimeMillis()
         if (playBaseUs < 0L || nowMs - lastResyncMs >= POLL_MS) {
-            val pos = engine.positionMs()
-            if (pos >= 0) {
-                val nativeUs = pos * 1000L
+            val nativeUs = engine.positionUs()
+            if (nativeUs >= 0) {
                 // Re-base on (re)start or when free-running has drifted; otherwise
                 // trust the smooth extrapolation so playback stays vsync-fluid.
                 if (playBaseUs < 0L || kotlin.math.abs(nativeUs - us) > RESYNC_US) {

@@ -7,7 +7,6 @@ import androidx.compose.animation.rememberSplineBasedDecay
 import androidx.compose.foundation.AndroidEmbeddedExternalSurface
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.calculatePan
@@ -61,6 +60,7 @@ import com.example.audio_video_framework_demo.studio.StudioUiState
 import com.example.audio_video_framework_demo.studio.model.ClipTrimMath
 import com.example.audio_video_framework_demo.studio.model.EditClip
 import com.example.audio_video_framework_demo.studio.model.EditTrack
+import com.example.audio_video_framework_demo.studio.model.TimelineGrid
 import com.example.audio_video_framework_demo.studio.model.TrackKind
 import com.example.audio_video_framework_demo.studio.model.EffectCatalog
 import com.example.audio_video_framework_demo.studio.model.isOverlayLane
@@ -752,14 +752,13 @@ fun Timeline(
             // Keyframe diamonds for the SELECTED clip at [rowTop,rowH] (剪映 关键帧).
             fun DrawScope.drawSelKeyframes(sel: EditClip, rowTop: Float, rowH: Float) {
                 val cy = rowTop + rowH - 9f
-                val playGrid = run {
-                    val f = 1_000_000L / state.project.projectFps.coerceAtLeast(1)
-                    (playheadUs / f) * f
-                }
+                val fps = state.project.projectFps.coerceAtLeast(1)
+                val f = 1_000_000L / fps
+                val playGrid = TimelineGrid.snapUs(playheadUs, fps)
+
                 for (k in sel.keyframes) {
                     val t = sel.keyframeTimelineUs(k.atUs) ?: continue
-                    val onPlayhead = kotlin.math.abs(t - playGrid) <=
-                        (1_000_000L / state.project.projectFps.coerceAtLeast(1)) / 2 + 1
+                    val onPlayhead = kotlin.math.abs(t - playGrid) <= f / 2 + 1
                     drawKeyframeDiamond(this, usToX(t), cy, onPlayhead)
                 }
             }

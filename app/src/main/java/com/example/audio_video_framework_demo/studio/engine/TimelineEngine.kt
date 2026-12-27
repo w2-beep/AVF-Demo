@@ -47,8 +47,8 @@ class TimelineEngine {
     // fresh Compositor whose filmstrip state resets to zero. We replay both here
     // after every rebuild/reconcile so thumbnails appear from t=0 on import.
     private val filmAnchorUs = longArrayOf(-1L, -1L, -1L, -1L)   // per-target, -1 = unset
-    private var filmViewLoMs = -1L
-    private var filmViewHiMs = -1L
+    private var filmViewLoUs = -1L
+    private var filmViewHiUs = -1L
     private var filmViewPps = 0.0
     // Overlay Filmstrip Band lane layout (ADR-0044 addendum), stashed for the same
     // replay reason as the anchors/view: a warm reconcile mints a fresh Compositor
@@ -185,7 +185,7 @@ class TimelineEngine {
         // relying on the dropped `editor?.` forwards) is what makes thumbnails
         // appear from t=0 instead of only after the user pans.
         replayFilmstripState(e)
-        if (playheadUs > 0) e.seek(playheadUs / 1000L, interactive = false)
+        if (playheadUs > 0) e.seek(playheadUs, interactive = false)
         return true
     }
 
@@ -255,7 +255,7 @@ class TimelineEngine {
             for (tx in track.transitions) {
                 val idx = sorted.indexOfFirst { it.id == tx.afterClipId }
                 if (idx < 0) continue
-                if (!e.addTransition(track.id, idx, tx.durationUs / 1000L, tx.name)) return false
+                if (!e.addTransition(track.id, idx, tx.durationUs, tx.name)) return false
             }
         }
         // Effect Segments (特效段, 剪映 画面特效, avf ADR-0046 / demo ADR-0009):
@@ -275,8 +275,8 @@ class TimelineEngine {
             }
             if (!e.addEffectSpan(
                     effect = effect,
-                    startMs = seg.startUs / 1000L,
-                    endMs = seg.endUs / 1000L,
+                    startUs = seg.startUs,
+                    endUs = seg.endUs,
                     spanId = seg.id,
                 )
             ) return false
@@ -486,13 +486,13 @@ class TimelineEngine {
      * no live transition matches (caller falls back to a warm reconcile).
      */
     @Synchronized
-    fun setTransitionDuration(trackId: String, afterClipIndex: Int, durationMs: Long): Boolean =
-        editor?.setTransitionDuration(trackId, afterClipIndex, durationMs) ?: false
+    fun setTransitionDurationUs(trackId: String, afterClipIndex: Int, durationUs: Long): Boolean =
+        editor?.setTransitionDuration(trackId, afterClipIndex, durationUs) ?: false
 
     @Synchronized fun play(): Boolean = editor?.play() ?: false
     @Synchronized fun pause(): Boolean = editor?.pause() ?: false
-    @Synchronized fun seekMs(ms: Long, interactive: Boolean): Boolean =
-        editor?.seek(ms.coerceAtLeast(0L), interactive) ?: false
+    @Synchronized fun seekUs(us: Long, interactive: Boolean): Boolean =
+        editor?.seek(us.coerceAtLeast(0L), interactive) ?: false
     @Synchronized fun step(frames: Int): Boolean = editor?.step(frames) ?: false
 
     /**
@@ -501,11 +501,11 @@ class TimelineEngine {
      * rung. Fill-only; the host debounces pan/zoom before calling this.
      */
     @Synchronized
-    fun setFilmstripView(visibleLoMs: Long, visibleHiMs: Long, pxPerSec: Double): Boolean {
-        filmViewLoMs = visibleLoMs.coerceAtLeast(0L)
-        filmViewHiMs = visibleHiMs.coerceAtLeast(0L)
+    fun setFilmstripView(visibleLoUs: Long, visibleHiUs: Long, pxPerSec: Double): Boolean {
+        filmViewLoUs = visibleLoUs.coerceAtLeast(0L)
+        filmViewHiUs = visibleHiUs.coerceAtLeast(0L)
         filmViewPps = pxPerSec
-        return editor?.setFilmstripView(filmViewLoMs, filmViewHiMs, filmViewPps) ?: false
+        return editor?.setFilmstripView(filmViewLoUs, filmViewHiUs, filmViewPps) ?: false
     }
 
     /**
@@ -575,8 +575,8 @@ class TimelineEngine {
         if (filmOverlayIds.isNotEmpty()) {
             e.setFilmstripOverlayLayout(filmOverlayIds, filmOverlayY, filmOverlayH)
         }
-        if (filmViewHiMs > filmViewLoMs && filmViewPps > 0.0) {
-            e.setFilmstripView(filmViewLoMs, filmViewHiMs, filmViewPps)
+        if (filmViewHiUs > filmViewLoUs && filmViewPps > 0.0) {
+            e.setFilmstripView(filmViewLoUs, filmViewHiUs, filmViewPps)
         }
     }
 
@@ -594,8 +594,8 @@ class TimelineEngine {
         return editor?.setFilmstripSurface(k, surface) ?: false
     }
 
-    fun positionMs(): Long = editor?.positionMs() ?: -1L
-    fun durationMs(): Long = editor?.durationMs() ?: -1L
+    fun positionUs(): Long = editor?.positionUs() ?: -1L
+    fun durationUs(): Long = editor?.durationUs() ?: -1L
     val isPrepared: Boolean get() = editor != null
 
     @Synchronized

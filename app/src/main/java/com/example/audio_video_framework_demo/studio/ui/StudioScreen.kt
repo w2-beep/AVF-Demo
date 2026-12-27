@@ -76,6 +76,7 @@ import com.example.audio_video_framework_demo.studio.EditorIntent
 import com.example.audio_video_framework_demo.studio.StudioUiState
 import com.example.audio_video_framework_demo.studio.model.CanvasRatio
 import com.example.audio_video_framework_demo.studio.model.EffectCatalog
+import com.example.audio_video_framework_demo.studio.model.TimelineGrid
 import com.example.audio_video_framework_demo.studio.model.TransitionMath
 
 @Composable
@@ -186,17 +187,15 @@ fun StudioScreen(
                         // video rect (fitW×fitH) that mirrors the native letterbox, so
                         // its geometry matches the drawn picture, not the full surface.
                         val sel = state.selectedClip
+                        val gridUs = state.gridPlayheadUs
                         if (sel != null &&
-                            state.playheadUs >= sel.timelineStartUs &&
-                            state.playheadUs < sel.timelineEndUs
+                            gridUs >= sel.timelineStartUs &&
+                            gridUs < sel.timelineEndUs
                         ) {
                             val density = LocalDensity.current
                             // Show the resolved pose at the playhead: static fields, or
                             // the animated curve sample for a keyframed clip (demo
                             // ADR-0004) so the box hugs the moving picture.
-                            val fps = state.project.projectFps.coerceAtLeast(1)
-                            val frameUs = 1_000_000L / fps
-                            val gridUs = (state.playheadUs / frameUs) * frameUs
                             val pose = sel.evalAt(sel.keyframeAnchorAt(gridUs))
                             Box(Modifier.size(fitW, fitH)) {
                                 CanvasTransformOverlay(
@@ -503,6 +502,7 @@ private fun BottomToolbar(state: StudioUiState, onIntent: (EditorIntent) -> Unit
     Row(
         Modifier
             .fillMaxWidth()
+            .horizontalScroll(rememberScrollState())
             .background(StudioColors.Surface)
             .padding(vertical = 8.dp),
         horizontalArrangement = Arrangement.SpaceEvenly,

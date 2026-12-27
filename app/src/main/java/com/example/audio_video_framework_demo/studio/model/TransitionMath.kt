@@ -60,11 +60,13 @@ object TransitionMath {
             // tail, clip b its head). remaining starts at each clip's full duration,
             // so this also enforces native's D ≤ 2·min(len A, len B).
             val maxHalf = minOf(remaining[a], remaining[b])
-            val half = (t.durationUs / 2).coerceAtMost(maxHalf)
-            val d = (half * 2).coerceAtLeast(0L)
-            if (d < MIN_US) continue                             // collapses to a cut
-            remaining[a] -= half
-            remaining[b] -= half
+            val rawD = minOf(t.durationUs, maxHalf * 2).coerceAtLeast(0L)
+            if (rawD < MIN_US) continue                            // 折叠为硬切
+            val d = TimelineGrid.quantizeDurationUs(rawD)
+            if (d < TimelineGrid.quantizeDurationUs(MIN_US)) continue
+            val lent = (d + 1) / 2                                // 保守的一半
+            remaining[a] -= lent
+            remaining[b] -= lent
             out.add(t.copy(durationUs = d))
         }
         return out

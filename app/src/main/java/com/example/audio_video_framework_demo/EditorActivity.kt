@@ -225,8 +225,8 @@ class EditorActivity : AppCompatActivity(), SurfaceHolder.Callback {
         override fun run() {
             val e = editor
             if (e != null && !userSeeking && durationMs > 0) {
-                val pos = e.positionMs()
-                if (pos >= 0) scrubBar.progress = msToBar(pos)
+                val pos = e.positionUs()
+                if (pos >= 0) scrubBar.progress = msToBar(pos / 1000L)
             }
             mainHandler.postDelayed(this, progressTickMs)
         }
@@ -247,7 +247,7 @@ class EditorActivity : AppCompatActivity(), SurfaceHolder.Callback {
     private val repaintDebounceMs = 120L
     private val repaintPreview = Runnable {
         val e = editor ?: return@Runnable
-        if (prepared && !playing) e.seek(e.positionMs().coerceAtLeast(0L))
+        if (prepared && !playing) e.seek(e.positionUs().coerceAtLeast(0L))
     }
 
     // A discrete TAP on the SeekBar often fires only onProgressChanged (no
@@ -259,7 +259,7 @@ class EditorActivity : AppCompatActivity(), SurfaceHolder.Callback {
     private val commitSeekDebounceMs = 130L
     private val commitSeek = Runnable {
         val e = editor ?: return@Runnable
-        if (prepared && !playing) e.seek(barToMs(scrubBar.progress), interactive = false)
+        if (prepared && !playing) e.seek(barToMs(scrubBar.progress) * 1000, interactive = false)
     }
 
     // Distinguish a TAP from a DRAG. A tap should NOT show a coarse proxy at all:
@@ -454,7 +454,7 @@ class EditorActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 // Tap or drag release: commit now (hold current frame, wait for the
                 // exact decode, present it once) and cancel the pending debounce.
                 mainHandler.removeCallbacks(commitSeek)
-                e.seek(ms, interactive = false)
+                e.seek(ms * 1000L, interactive = false)
                 statusText.text = "seek ${ms}ms / ${durationMs}ms"
             }
             override fun onProgressChanged(sb: SeekBar, progress: Int, fromUser: Boolean) {
@@ -468,7 +468,7 @@ class EditorActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 val dragging = userSeeking &&
                     (SystemClock.uptimeMillis() - gestureStartMs) >= dragProxyThresholdMs
                 if (dragging) {
-                    e.seek(ms, interactive = true)
+                    e.seek(ms * 1000L, interactive = true)
                 }
                 // Debounced committed landing: covers taps (incl. those that skip
                 // onStopTrackingTouch) and the end of a slow/paused drag.
@@ -819,7 +819,7 @@ class EditorActivity : AppCompatActivity(), SurfaceHolder.Callback {
             // declared media track, so a typo here turns the call into false.
             val ok = e.addEffectSpan(
                 EffectInstance(s.effect),
-                s.startMs, s.endMs,
+                s.startMs * 1000L, s.endMs * 1000L,
                 targetTrackId = s.targetTrackId,
             )
             if (!ok) {
@@ -834,7 +834,7 @@ class EditorActivity : AppCompatActivity(), SurfaceHolder.Callback {
         // sees them when the timeline opens and prewarms their frozen frames.
         // Stashed in the Editor, they apply to BOTH preview and export.
         for (t in pendingTransitions) {
-            if (!e.addTransition(t.trackId, t.afterIndex, t.durMs, t.name)) {
+            if (!e.addTransition(t.trackId, t.afterIndex, t.durMs * 1000L, t.name)) {
                 toast("addTransition failed: ${t.trackId} after #${t.afterIndex} " +
                       "${t.name} ${t.durMs}ms")
                 e.release(); return
@@ -897,7 +897,7 @@ class EditorActivity : AppCompatActivity(), SurfaceHolder.Callback {
             if (!e.pause()) { toast("pause failed"); return }
             playing = false
             stopProgressTicker()
-            statusText.text = "paused @ ${e.positionMs()}ms / ${durationMs}ms"
+            statusText.text = "paused @ ${e.positionUs() / 1000L}ms / ${durationMs}ms"
         } else {
             if (!e.play()) { toast("play failed"); return }
             playing = true
@@ -973,10 +973,11 @@ class EditorActivity : AppCompatActivity(), SurfaceHolder.Callback {
         // after so it reflects the new playhead.
         mainHandler.postDelayed({
             if (!userSeeking && durationMs > 0) {
-                val pos = e.positionMs()
-                if (pos >= 0) {
-                    scrubBar.progress = msToBar(pos)
-                    statusText.text = "frame @ ${pos}ms / ${durationMs}ms"
+                val posUs = e.positionUs()
+                if (posUs >= 0) {
+                    val posMs = posUs / 1000L
+                    scrubBar.progress = msToBar(posMs)
+                    statusText.text = "frame @ ${posMs}ms / ${durationMs}ms"
                 }
             }
         }, 80L)
@@ -1123,8 +1124,8 @@ class EditorActivity : AppCompatActivity(), SurfaceHolder.Callback {
     private fun onFreeze() {
         val e = editor ?: return
         if (!prepared || playing) { toast("Prepare & pause first"); return }
-        val tMs = e.positionMs().coerceAtLeast(0L)
-        val tUs = tMs * 1000L
+        val tUs = e.positionUs().coerceAtLeast(0L)
+        val tMs = tUs / 1000L
         val nUs = parseMs(freezeDurInput, 2000L).coerceAtLeast(1L) * 1000L
         val durUs = durationMs * 1000L
 
@@ -1220,7 +1221,7 @@ class EditorActivity : AppCompatActivity(), SurfaceHolder.Callback {
         refreshClipsText()
         onPrepare()
         if (editor != null) {
-            editor?.seek(tMs, interactive = false)
+            editor?.seek(tUs, interactive = false)
             statusText.text = "froze @ ${tMs}ms for ${nUs / 1000}ms · ${pendingClips.size} clips"
         }
     }
@@ -1477,7 +1478,8 @@ class EditorActivity : AppCompatActivity(), SurfaceHolder.Callback {
         }
         override fun onFirstFrameRendered() {
             mainHandler.post {
-                durationMs = (editor?.durationMs() ?: -1L).coerceAtLeast(0L)
+                val durUs = editor?.durationUs() ?: -1L
+                durationMs = if (durUs >= 0) durUs / 1000L else 0L
                 updateControls()
                 // Keep the bar synced even while paused (step/seek move it).
                 startProgressTicker()

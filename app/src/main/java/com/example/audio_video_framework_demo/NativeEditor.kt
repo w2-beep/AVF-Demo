@@ -350,7 +350,7 @@ class NativeEditor {
 
     /**
      * Add a time-ranged Effect Track span (issues 0017 / 0018 / 0019). While
-     * the playhead is inside `[startMs, endMs)` the [effect] re-processes
+     * the playhead is inside `[startUs, endUs)` the [effect] re-processes
      * either the WHOLE composited frame (Scope = global) or ONE specific
      * track's picture before it is composited (Scope = track:<id>); outside
      * the range it is a pass-through.
@@ -368,20 +368,20 @@ class NativeEditor {
      *
      *   addEffectSpan(
      *       effectOf("grayscale", "u_intensity" to floatArrayOf(0.5f)),
-     *       startMs = 0, endMs = 1000, targetTrackId = "pip",
+     *       startUs = 0, endUs = 1000_000, targetTrackId = "pip",
      *   )
      */
     fun addEffectSpan(
         effect: EffectInstance,
-        startMs: Long,
-        endMs: Long,
+        startUs: Long,
+        endUs: Long,
         trackId: String = "fx-0",
         targetTrackId: String = "",
         spanId: String = "",
     ): Boolean {
         check(handle != 0L) { "editor already released" }
         return nativeAddEffectSpan(
-            handle, trackId, effect, startMs, endMs, targetTrackId, spanId,
+            handle, trackId, effect, startUs, endUs, targetTrackId, spanId,
         )
     }
 
@@ -400,7 +400,7 @@ class NativeEditor {
 
     /**
      * Add a boundary Transition (ADR-0029, 剪映-style) between two ADJACENT
-     * clips on ONE track. The window of [durationMs] straddles their shared
+     * clips on ONE track. The window of [durationUs] straddles their shared
      * boundary (D/2 on each side) and does NOT ripple — the total timeline
      * length is unchanged. In the lead-in half the outgoing clip plays while
      * the incoming clip's first frame is frozen; in the lag half the incoming
@@ -411,7 +411,7 @@ class NativeEditor {
      * - [afterClipIndex]: the OUTGOING clip's index within that track's clips
      *   ordered by timeline_start; the transition sits between it and the next
      *   clip (so you need at least two abutting clips on that track).
-     * - [durationMs]: the window width D (> 0). Clamped/validated at prepare.
+     * - [durationUs]: the window width D (> 0). Clamped/validated at prepare.
      * - [name]: the Transition Definition name (one of [availableTransitions]),
      *   e.g. "dissolve", "wipe-right" (ADR-0030).
      *
@@ -422,11 +422,11 @@ class NativeEditor {
     fun addTransition(
         trackId: String,
         afterClipIndex: Int,
-        durationMs: Long,
+        durationUs: Long,
         name: String = "dissolve",
     ): Boolean {
         check(handle != 0L) { "editor already released" }
-        return nativeAddTransition(handle, trackId, afterClipIndex, name, durationMs)
+        return nativeAddTransition(handle, trackId, afterClipIndex, name, durationUs)
     }
 
     /**
@@ -442,10 +442,10 @@ class NativeEditor {
     fun setTransitionDuration(
         trackId: String,
         afterClipIndex: Int,
-        durationMs: Long,
+        durationUs: Long,
     ): Boolean {
         check(handle != 0L) { "editor already released" }
-        return nativeSetTransitionDuration(handle, trackId, afterClipIndex, durationMs)
+        return nativeSetTransitionDuration(handle, trackId, afterClipIndex, durationUs)
     }
 
     // --- Unified timeline API (ADR-0004) ----------------------------------
@@ -458,8 +458,8 @@ class NativeEditor {
     // interactive=true: proxy-immediate, smooth for continuous dragging.
     // interactive=false: committed landing (tap / drag release) — briefly waits
     // for the exact frame so the picture doesn't jump on settle (ADR-0013).
-    fun seek(positionMs: Long, interactive: Boolean = true): Boolean =
-        nativeSeek(handle, positionMs, interactive)
+    fun seek(positionUs: Long, interactive: Boolean = true): Boolean =
+        nativeSeek(handle, positionUs, interactive)
     fun play():  Boolean = nativePlay(handle)
     fun pause(): Boolean = nativePause(handle)
     fun step(frames: Int): Boolean = nativeStep(handle, frames)
@@ -482,7 +482,7 @@ class NativeEditor {
      * Pass a negative value to let the engine keep its own last-applied position.
      */
     fun reconcile(playheadUs: Long = -1L): Boolean =
-        handle != 0L && nativeReconcile(handle, if (playheadUs < 0) -1L else playheadUs / 1000L)
+        handle != 0L && nativeReconcile(handle, playheadUs)
 
     /** Composition rate (project fps) for preview playback (ADR-0011); default 30. */
     fun setProjectFps(fps: Int): Boolean = nativeSetProjectFps(handle, fps)
@@ -498,14 +498,14 @@ class NativeEditor {
         handle != 0L && nativeSetProjectResolution(handle, width, height)
 
     /** Current clip duration in ms, or -1 if not prepared. */
-    fun durationMs(): Long = nativeDurationMs(handle)
+    fun durationUs(): Long = nativeDurationUs(handle)
 
     /**
      * Current playhead in ms, or -1 before the first frame lands. Cheap;
      * UI is expected to poll this on a ~200ms tick to drive a progress
      * bar. Safe to call from the main thread.
      */
-    fun positionMs(): Long = nativePositionMs(handle)
+    fun positionUs(): Long = nativePositionUs(handle)
 
     /**
      * Total resident proxies summed across all tracks (debug / fill progress).
@@ -524,9 +524,9 @@ class NativeEditor {
      * range (hi <= lo) or pxPerSec <= 0 disables Filmstrip fill. High-frequency —
      * the caller should debounce pan/zoom.
      */
-    fun setFilmstripView(visibleLoMs: Long, visibleHiMs: Long, pxPerSec: Double): Boolean {
+    fun setFilmstripView(visibleLoUs: Long, visibleHiUs: Long, pxPerSec: Double): Boolean {
         if (handle == 0L) return false
-        return nativeSetFilmstripView(handle, visibleLoMs, visibleHiMs, pxPerSec)
+        return nativeSetFilmstripView(handle, visibleLoUs, visibleHiUs, pxPerSec)
     }
 
     /**
@@ -734,34 +734,34 @@ class NativeEditor {
     ): Boolean
     private external fun nativeAddEffectSpan(
         handle: Long, trackId: String, effect: EffectInstance,
-        startMs: Long, endMs: Long, targetTrackId: String, spanId: String,
+        startUs: Long, endUs: Long, targetTrackId: String, spanId: String,
     ): Boolean
     private external fun nativeSetEffectSpanParam(
         handle: Long, spanId: String, key: String, value: FloatArray,
     ): Boolean
     private external fun nativeSetTransitionDuration(
-        handle: Long, trackId: String, afterClipIndex: Int, durationMs: Long,
+        handle: Long, trackId: String, afterClipIndex: Int, durationUs: Long,
     ): Boolean
     private external fun nativeAddTransition(
         handle: Long, trackId: String, afterClipIndex: Int,
-        name: String, durationMs: Long,
+        name: String, durationUs: Long,
     ): Boolean
     private external fun nativePrepare(handle: Long): Boolean
     private external fun nativeSeek(
-        handle: Long, positionMs: Long, interactive: Boolean,
+        handle: Long, positionUs: Long, interactive: Boolean,
     ): Boolean
     private external fun nativePlay(handle: Long): Boolean
     private external fun nativePause(handle: Long): Boolean
     private external fun nativeStep(handle: Long, frames: Int): Boolean
     private external fun nativeClearClips(handle: Long): Boolean
-    private external fun nativeReconcile(handle: Long, playheadMs: Long): Boolean
+    private external fun nativeReconcile(handle: Long, playheadUs: Long): Boolean
     private external fun nativeSetProjectFps(handle: Long, fps: Int): Boolean
     private external fun nativeSetProjectResolution(handle: Long, width: Int, height: Int): Boolean
-    private external fun nativeDurationMs(handle: Long): Long
-    private external fun nativePositionMs(handle: Long): Long
+    private external fun nativeDurationUs(handle: Long): Long
+    private external fun nativePositionUs(handle: Long): Long
     private external fun nativeScrubProxyCount(handle: Long): Long
     private external fun nativeSetFilmstripView(
-        handle: Long, visibleLoMs: Long, visibleHiMs: Long, pxPerSec: Double,
+        handle: Long, visibleLoUs: Long, visibleHiUs: Long, pxPerSec: Double,
     ): Boolean
     private external fun nativeSetFilmstripAnchor(handle: Long, k: Int, centerUs: Long): Boolean
     private external fun nativeSetFilmstripOverlayLayout(
@@ -826,7 +826,6 @@ class NativeEditor {
             return EffectInstance(name, keys, vals)
         }
 
-        @JvmStatic
         private external fun nativeAvailableEffects(): Array<String>
 
         @JvmStatic

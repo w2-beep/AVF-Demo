@@ -75,23 +75,28 @@ object ClipTrimMath {
     )
 
     fun preview(clip: EditClip, dxPx: Float, pxPerUs: Float, left: Boolean): Preview {
-        val dxUs = (dxPx / pxPerUs).toLong()
+        val dxUs = TimelineGrid.snapDeltaUs((dxPx / pxPerUs).toLong())
         val speed = clip.trimSpeed()
+        val minClipUs = TimelineGrid.quantizeDurationUs(MIN_CLIP_US)
         return when {
             clip.isStill && left -> Preview(
-                startUs = (clip.timelineStartUs + dxUs).coerceAtLeast(0L),
+                startUs = TimelineGrid.snapUs((clip.timelineStartUs + dxUs).coerceAtLeast(0L)),
                 sourceInUs = clip.sourceInUs, sourceOutUs = NONE,
-                stillDurationUs = (clip.stillDurationUs - dxUs).coerceAtLeast(MIN_CLIP_US),
+                stillDurationUs = TimelineGrid.quantizeDurationUs(
+                    (clip.stillDurationUs - dxUs).coerceAtLeast(minClipUs)
+                ),
                 speed = speed,
             )
             clip.isStill -> Preview(
                 startUs = clip.timelineStartUs,
                 sourceInUs = clip.sourceInUs, sourceOutUs = NONE,
-                stillDurationUs = (clip.stillDurationUs + dxUs).coerceAtLeast(MIN_CLIP_US),
+                stillDurationUs = TimelineGrid.quantizeDurationUs(
+                    (clip.stillDurationUs + dxUs).coerceAtLeast(minClipUs)
+                ),
                 speed = speed,
             )
             left -> Preview(
-                startUs = (clip.timelineStartUs + dxUs).coerceAtLeast(0L),
+                startUs = TimelineGrid.snapUs((clip.timelineStartUs + dxUs).coerceAtLeast(0L)),
                 sourceInUs = (clip.sourceInUs + (dxUs * speed).toLong()).coerceAtLeast(0L),
                 sourceOutUs = clip.effectiveSourceOutUs, stillDurationUs = NONE,
                 speed = speed,
@@ -99,7 +104,7 @@ object ClipTrimMath {
             else -> Preview(
                 startUs = clip.timelineStartUs, sourceInUs = clip.sourceInUs,
                 sourceOutUs = (clip.effectiveSourceOutUs + (dxUs * speed).toLong())
-                    .coerceAtLeast(clip.sourceInUs + MIN_CLIP_US),
+                    .coerceAtLeast(clip.sourceInUs + minClipUs),
                 stillDurationUs = NONE, speed = speed,
             )
         }
@@ -118,15 +123,19 @@ object ClipTrimMath {
     }
 
     fun commit(clip: EditClip, dxPx: Float, pxPerUs: Float, left: Boolean): Commit {
-        val dxUs = (dxPx / pxPerUs).toLong()
+        val dxUs = TimelineGrid.snapDeltaUs((dxPx / pxPerUs).toLong())
         // Double (not Float clip.speed) so commit's source math matches [preview]'s
         // to the microsecond — a Float/Double split is what let them drift before.
         val speed = clip.trimSpeed()
+        val minClipUs = TimelineGrid.quantizeDurationUs(MIN_CLIP_US)
         return when {
             clip.isStill && left ->
-                Commit.Move((clip.timelineStartUs + dxUs).coerceAtLeast(0L))
+            Commit.Move(TimelineGrid.snapUs((clip.timelineStartUs + dxUs).coerceAtLeast(0L)))
             clip.isStill ->
-                Commit.Trim(0L, (clip.stillDurationUs + dxUs).coerceAtLeast(MIN_CLIP_US))
+            Commit.Trim(
+                0L,
+                TimelineGrid.quantizeDurationUs((clip.stillDurationUs + dxUs).coerceAtLeast(minClipUs)),
+            )
             left ->
                 Commit.Trim(
                     (clip.sourceInUs + (dxUs * speed).toLong()).coerceAtLeast(0L),
@@ -136,7 +145,7 @@ object ClipTrimMath {
                 Commit.Trim(
                     clip.sourceInUs,
                     (clip.effectiveSourceOutUs + (dxUs * speed).toLong())
-                        .coerceAtLeast(clip.sourceInUs + MIN_CLIP_US),
+                        .coerceAtLeast(clip.sourceInUs + minClipUs),
                 )
         }
     }

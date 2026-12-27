@@ -3,6 +3,7 @@ package com.example.audio_video_framework_demo.studio.model
 import com.example.audio_video_framework_demo.EffectInstance
 import com.example.audio_video_framework_demo.TextAnim
 import com.example.audio_video_framework_demo.TextStyle
+import kotlin.math.roundToLong
 
 /**
  * The host-owned editable Timeline (ADR-0001, demo repo). An [EditProject] is an
@@ -145,12 +146,15 @@ data class EditClip(
 
     /** Derived timeline duration (CONTEXT: derived, not stored — except stills). */
     val timelineDurationUs: Long
-        get() = if (isStill) {
-            stillDurationUs
+    get() {
+        val rawUs = if (isStill) {
+            stillDurationUs.coerceAtLeast(1L)
         } else {
             val s = if (speed > 0f) speed.toDouble() else 1.0
-            ((effectiveSourceOutUs - sourceInUs) / s).toLong().coerceAtLeast(1L)
+            ((effectiveSourceOutUs - sourceInUs) / s).roundToLong().coerceAtLeast(1L)
         }
+        return TimelineGrid.quantizeDurationUs(rawUs)
+    }
 
     val timelineEndUs: Long get() = timelineStartUs + timelineDurationUs
 

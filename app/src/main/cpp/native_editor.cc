@@ -1084,14 +1084,14 @@ JNI_FN(jlong, nativeMeasureText)(JNIEnv* env, jobject, jlong handle,
 }
 
 // Adds a time-ranged Effect Track span (issues 0017 / 0018 / 0019): while the
-// playhead is inside [startMs, endMs) `jeffect` re-processes either the whole
+// playhead is inside [startUs, endUs) `jeffect` re-processes either the whole
 // composite (Scope = global) or one specific track's picture pre-composite
 // (Scope = track:<id>). `jtrackId` names the OWNING effect track (auto-
 // declared if absent); `jtargetTrackId` selects the Scope — empty / null →
 // global; non-empty → must reference a declared media track. Times are ms.
 JNI_FN(jboolean, nativeAddEffectSpan)(JNIEnv* env, jobject, jlong handle,
                                       jstring jtrackId, jobject jeffect,
-                                      jlong startMs, jlong endMs,
+                                      jlong startUs, jlong endUs,
                                       jstring jtargetTrackId, jstring jspanId) {
     auto* h = holder_of(handle);
     if (!h || !jeffect) return JNI_FALSE;
@@ -1126,8 +1126,8 @@ JNI_FN(jboolean, nativeAddEffectSpan)(JNIEnv* env, jobject, jlong handle,
 
     auto r = h->editor->add_effect_span(
         track_id, std::move(effect),
-        avf::ClockTime::from_milliseconds(startMs),
-        avf::ClockTime::from_milliseconds(endMs),
+        avf::ClockTime::from_microseconds(startUs),
+        avf::ClockTime::from_microseconds(endUs),
         target_track_id, span_id);
     if (!r) {
         LOGE("add_effect_span failed: %s", r.error().message().c_str());
@@ -1178,13 +1178,13 @@ JNI_FN(jboolean, nativeSetEffectSpanParam)(JNIEnv* env, jobject, jlong handle,
 // `afterClipIndex` is the OUTGOING clip's index within that track's clips
 // ordered by timeline_start (the transition sits on its boundary with the
 // next clip). `jname` is the Transition Definition name (one of
-// available_transitions(), e.g. "dissolve", "wipe-right"). `durationMs` is the
+// available_transitions(), e.g. "dissolve", "wipe-right"). `durationUs` is the
 // window width straddling the boundary (D/2 on each side). The full
 // abut/fit/overrun validation runs at prepare() / start_export() against the
 // resolved clip set, so a bad pairing fails there with a reason rather than here.
 JNI_FN(jboolean, nativeAddTransition)(JNIEnv* env, jobject, jlong handle,
                                       jstring jtrackId, jint afterClipIndex,
-                                      jstring jname, jlong durationMs) {
+                                      jstring jname, jlong durationUs) {
     auto* h = holder_of(handle);
     if (!h) return JNI_FALSE;
 
@@ -1206,7 +1206,7 @@ JNI_FN(jboolean, nativeAddTransition)(JNIEnv* env, jobject, jlong handle,
         track_id,
         static_cast<std::size_t>(afterClipIndex < 0 ? 0 : afterClipIndex),
         avf::TransitionInstance(name),
-        avf::ClockTime::from_milliseconds(durationMs));
+        avf::ClockTime::from_microseconds(durationUs));
     if (!r) {
         LOGE("add_transition failed: %s", r.error().message().c_str());
         return JNI_FALSE;
@@ -1221,7 +1221,7 @@ JNI_FN(jboolean, nativeAddTransition)(JNIEnv* env, jobject, jlong handle,
 // live transition matches (caller falls back to a warm reconcile).
 JNI_FN(jboolean, nativeSetTransitionDuration)(JNIEnv* env, jobject, jlong handle,
                                               jstring jtrackId, jint afterClipIndex,
-                                              jlong durationMs) {
+                                              jlong durationUs) {
     auto* h = holder_of(handle);
     if (!h) return JNI_FALSE;
 
@@ -1235,7 +1235,7 @@ JNI_FN(jboolean, nativeSetTransitionDuration)(JNIEnv* env, jobject, jlong handle
     auto r = h->editor->set_transition_duration(
         track_id,
         static_cast<std::size_t>(afterClipIndex < 0 ? 0 : afterClipIndex),
-        avf::ClockTime::from_milliseconds(durationMs));
+        avf::ClockTime::from_microseconds(durationUs));
     if (!r) {
         LOGE("set_transition_duration failed: %s", r.error().message().c_str());
         return JNI_FALSE;
@@ -1273,12 +1273,12 @@ SIMPLE_CTRL(nativeClearClips, clear_clips)
 // must drive the landing — otherwise the preview jumps backwards onto a stale
 // clip (e.g. a text overlay that ended before the real cursor).
 JNI_FN(jboolean, nativeReconcile)(JNIEnv*, jobject, jlong handle,
-                                  jlong playhead_ms) {
+                                  jlong playhead_us) {
     auto* h = holder_of(handle);
     if (!h) return JNI_FALSE;
-    avf::ClockTime playhead = playhead_ms < 0
+    avf::ClockTime playhead = playhead_us < 0
                                   ? avf::kClockTimeNone
-                                  : avf::ClockTime::from_milliseconds(playhead_ms);
+                                  : avf::ClockTime::from_microseconds(playhead_us);
     auto r = h->editor->reconcile(playhead);
     if (!r) {
         LOGW("reconcile failed: %s", r.error().message().c_str());
@@ -1345,36 +1345,36 @@ JNI_FN(jboolean, nativePrepare)(JNIEnv*, jobject, jlong handle) {
     return JNI_TRUE;
 }
 
-JNI_FN(jboolean, nativeSeek)(JNIEnv*, jobject, jlong handle, jlong position_ms,
+JNI_FN(jboolean, nativeSeek)(JNIEnv*, jobject, jlong handle, jlong position_us,
                              jboolean interactive) {
     auto* h = holder_of(handle);
     if (!h) return JNI_FALSE;
-    auto r = h->editor->seek(avf::ClockTime::from_milliseconds(position_ms),
+    auto r = h->editor->seek(avf::ClockTime::from_microseconds(position_us),
                              interactive == JNI_TRUE);
     if (!r) {
-        LOGW("seek(%lld) failed: %s", static_cast<long long>(position_ms),
+        LOGW("seek(%lld) failed: %s", static_cast<long long>(position_us),
              r.error().message().c_str());
         return JNI_FALSE;
     }
     return JNI_TRUE;
 }
 
-JNI_FN(jlong, nativeDurationMs)(JNIEnv*, jobject, jlong handle) {
+JNI_FN(jlong, nativeDurationUs)(JNIEnv*, jobject, jlong handle) {
     auto* h = holder_of(handle);
     if (!h) return -1;
     avf::ClockTime d = h->editor->duration();
     if (!d.is_valid()) return -1;
-    return static_cast<jlong>(d.nanoseconds() / 1'000'000);
+    return static_cast<jlong>(d.microseconds());
 }
 
 // Current playhead in ms, or -1 before the first frame lands. Cheap pull —
 // UI is expected to poll this on a ~200ms tick to drive the progress bar.
-JNI_FN(jlong, nativePositionMs)(JNIEnv*, jobject, jlong handle) {
+JNI_FN(jlong, nativePositionUs)(JNIEnv*, jobject, jlong handle) {
     auto* h = holder_of(handle);
     if (!h) return -1;
     avf::ClockTime p = h->editor->position();
     if (!p.is_valid()) return -1;
-    return static_cast<jlong>(p.nanoseconds() / 1'000'000);
+    return static_cast<jlong>(p.microseconds());
 }
 
 // --- Scrub Cache count (ADR-0013/0014/0015) --------------------------------
@@ -1396,13 +1396,13 @@ JNI_FN(jlong, nativeScrubProxyCount)(JNIEnv*, jobject, jlong handle) {
 // presenting thumbnails into a Filmstrip Surface is a separate call. The host
 // debounces pan/zoom before calling this.
 JNI_FN(jboolean, nativeSetFilmstripView)(JNIEnv*, jobject, jlong handle,
-                                         jlong visibleLoMs, jlong visibleHiMs,
+                                         jlong visibleLoUs, jlong visibleHiUs,
                                          jdouble pxPerSec) {
     auto* h = holder_of(handle);
     if (!h) return JNI_FALSE;
     auto r = h->editor->set_filmstrip_view(
-        avf::ClockTime::from_milliseconds(visibleLoMs),
-        avf::ClockTime::from_milliseconds(visibleHiMs),
+        avf::ClockTime::from_microseconds(visibleLoUs),
+        avf::ClockTime::from_microseconds(visibleHiUs),
         static_cast<double>(pxPerSec));
     if (!r) {
         LOGW("set_filmstrip_view failed: %s", r.error().message().c_str());
